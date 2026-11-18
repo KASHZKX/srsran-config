@@ -1,27 +1,25 @@
 #!/usr/bin/env bash
-set -u
-[[ $EUID == 0 ]] || { echo "Use make ue-check (sudo required)" >&2; exit 1; }
-date -u
-echo '=== Namespace interfaces and source routing ==='
-ip -n ue1 -4 addr show || exit 1
-ip -n ue1 -4 rule show || exit 1
-for table in 1001 1002; do
-  echo "Routing table $table"
-  ip -n ue1 -4 route show table "$table"
-done
+# Check both UE namespaces and optionally ping the supplied destinations.
+set -uo pipefail
+[[ $EUID == 0 ]] || { echo "Run sudo bash check-ue-network.sh [destination ...]" >&2; exit 1; }
+date -Is
 status=0
-for tun in tun_srsue_pdu1 tun_srsue_pdu2; do
-  source_ip=$(ip -n ue1 -4 -o addr show dev "$tun" | awk '{split($4,a,"/");print a[1];exit}')
-  if [[ -z $source_ip ]]; then
-    echo "FAIL $tun has no IPv4"
+for ns in ue1 ue2; do
+  echo "=== $ns/tun_srsue ==="
+  ip -n "$ns" -4 addr show dev tun_srsue || { status=1; continue; }
+  ip -n "$ns" -4 route show || status=1
+  source_ip=$(ip -n "$ns" -4 -o addr show dev tun_srsue |
+    awk '{split($4,a,"/");print a[1];exit}')
+  [[ -n $source_ip ]] || { echo "FAIL $ns has no PDU IPv4"; status=1; continue; }
+  route=$(ip -n "$ns" -4 route show default)
+  if [[ $route != "default dev tun_srsue "* || $route == *" via "* ]]; then
+    echo "FAIL $ns needs a direct TUN default route, got: $route"
     status=1
-    continue
   fi
-  for destination in 8.8.8.8 192.168.56.112; do
-    echo "=== $tun source=$source_ip destination=$destination ==="
-    ip -n ue1 -4 route get "$destination" from "$source_ip" || status=1
-    ip netns exec ue1 ping -n -I "$source_ip" -c 3 -W 2 "$destination" || status=1
+  ip -n "$ns" -4 route get 8.8.8.8 || status=1
+  # Reachability beyond PDU setup is tested only for explicit destinations.
+  for destination in "$@"; do
+    ip netns exec "$ns" ping -n -I "$source_ip" -c 3 -W 2 "$destination" || status=1
   done
-  ip -n ue1 -s link show dev "$tun"
 done
 exit "$status"

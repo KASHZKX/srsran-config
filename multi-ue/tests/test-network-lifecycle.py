@@ -1,73 +1,181 @@
-import json, os, pathlib, subprocess, tempfile
-base=pathlib.Path(__file__).resolve().parent.parent
-with tempfile.TemporaryDirectory(prefix='multi-ue-test-') as tmp:
- p=pathlib.Path(tmp)
- runner=p/'run.sh'
- runner.write_text((base/'run-ue.sh').read_text().replace('[[ $EUID == 0 ]]','true').replace('/run/lock/',tmp+'/').replace('/run/srsran-',tmp+'/srsran-'))
- (p/'ue.conf').write_text('[gw]\nnetns=ue1\nip_devname=tun_srsue_pdu1\n')
- (p/'ip').write_text("""#!/bin/bash
+"""Exercise namespace isolation, routing, and launcher shutdown without sudo."""
+import os
+import pathlib
+import re
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+
+BASE = pathlib.Path(__file__).resolve().parent.parent
+
+
+class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='multi-ue-test-')
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+        self.processes = []
+        self.addCleanup(self.stop_processes)
+        launcher = (BASE / 'run-ue.sh').read_text()
+        launcher = launcher.replace('[[ $EUID == 0 ]]', 'true')
+        launcher = launcher.replace('/run/lock/', self.tmp.name + '/')
+        launcher = launcher.replace('/run/srsran-', self.tmp.name + '/srsran-')
+        (self.root / 'run.sh').write_text(launcher)
+        for ns in ('ue1', 'ue2'):
+            (self.root / (ns + '.conf')).write_text(
+                '[gw]\nnetns=' + ns + '\nip_devname=tun_srsue\n')
+        (self.root / 'ip').write_text('''#!/usr/bin/env bash
 echo "ip $*" >>"$TEST_ROOT/events"
 if [[ $1 == netns && $2 == list ]]; then
- [[ ! -f $TEST_ROOT/ns ]] || echo ue1
+  for item in "$TEST_ROOT"/ns-*; do
+    [[ ! -f $item ]] || echo "${item##*/ns-}"
+  done
 elif [[ $1 == netns && $2 == add ]]; then
- touch "$TEST_ROOT/ns"
-elif [[ $* == *"addr show"* ]]; then
- [[ ! -f $TEST_ROOT/tun ]] || echo '3: tun_srsue_pdu1 inet 10.60.0.1/32 scope global tun_srsue_pdu1'
-elif [[ $* == *"link show"* ]]; then
- [[ -f $TEST_ROOT/tun ]]
+  touch "$TEST_ROOT/ns-$3"
+elif [[ $1 == -n ]]; then
+  ns=$2
+  if [[ $* == *"addr show"* ]]; then
+    [[ -f $TEST_ROOT/tun-$ns ]] || exit 1
+    address=10.60.0.1
+    [[ $ns != ue2 ]] || address=10.60.128.1
+    echo "3: tun_srsue inet $address/32 scope global tun_srsue"
+  elif [[ $* == *"link show"* ]]; then
+    [[ -f $TEST_ROOT/tun-$ns ]]
+  elif [[ $* == *"route replace"* ]]; then
+    [[ $TEST_MODE != routefail ]] || exit 2
+    shift 3
+    printf '%s\\n' "$*" >"$TEST_ROOT/route-$ns"
+  fi
 fi
-""")
- (p/'fake-ue').write_text("""#!/bin/bash
-trap 'exit 0' TERM
-[[ $TEST_MODE == no-pdu ]] || touch "$TEST_ROOT/tun"
-if [[ $TEST_MODE == ready ]]; then sleep 3; exit 0; fi
+''')
+        (self.root / 'fake-ue').write_text('''#!/usr/bin/env bash
+ns=$(python3 - "$1" <<'PY'
+import configparser, sys
+c = configparser.ConfigParser(); c.read(sys.argv[1]); print(c['gw']['netns'])
+PY
+)
+echo $$ >"$TEST_ROOT/pid-$ns"
+cleanup() { rm -f "$TEST_ROOT/tun-$ns"; }
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+[[ $TEST_MODE == no-pdu ]] || touch "$TEST_ROOT/tun-$ns"
+if [[ $TEST_MODE == ready ]]; then sleep 2.5; exit 0; fi
 while true; do sleep 0.1; done
-""")
- (p/'route').write_text('#!/bin/bash\necho "route $*" >>"$TEST_ROOT/events"\n[[ $TEST_MODE != routefail ]]\n')
- for name in ('ip','fake-ue','route'):(p/name).chmod(0o755)
- env=dict(os.environ,PATH=tmp+':'+os.environ['PATH'],TEST_ROOT=tmp,UE_ROUTE_TIMEOUT='2')
- def run(mode):
-  env['TEST_MODE']=mode
-  return subprocess.run(['bash',str(runner),str(p/'fake-ue'),str(p/'ue.conf'),'1',str(p/'route')],env=env,capture_output=True,text=True,timeout=15)
- result=run('ready')
- assert result.returncode==0,(result.stdout,result.stderr)
- events=(p/'events').read_text()
- assert 'ip netns add ue1' in events and 'route ue1 tun_srsue_pdu1 1' in events,events
- print('PASS namespace creation and automatic source-route setup',flush=True)
- result=run('ready')
- assert result.returncode!=0 and 'already exists' in result.stderr,result
- print('PASS existing interface is protected',flush=True)
- (p/'tun').unlink()
- result=run('no-pdu')
- assert result.returncode!=0 and 'No PDU IPv4' in result.stderr,result
- print('PASS no PDU IPv4 returns failure and terminates child',flush=True)
- result=run('routefail')
- assert result.returncode!=0 and 'Route setup failed' in result.stderr,result
- print('PASS route failure returns failure and terminates child',flush=True)
- core=p/'core.sh'
- core.write_text((base/'core-session.sh').read_text().replace('/tmp/srsran-multi-ue-core-reset.lock',tmp+'/core.lock'))
- (p/'microk8s').write_text("""#!/usr/bin/env python3
-import json,os,pathlib,sys
-p=pathlib.Path(os.environ['TEST_ROOT']); a=sys.argv[1:]
-def stamp(nf):
- return ('2026-11-17T18:40:00Z' if nf=='smf' else '2026-11-17T18:41:00Z') if (p/(nf+'-reset')).exists() else ('2026-11-17T18:33:00Z' if nf=='smf' else '2026-11-17T17:00:00Z')
-if 'get' in a:
- nf=a[a.index('-l')+1].split('=')[1]
- if a[-1]=='name':print('pod/'+nf+'-old')
- else:print(json.dumps({'items':[{'metadata':{'name':nf+'-new'},'status':{'phase':'Running','conditions':[{'type':'Ready','status':'True'}],'containerStatuses':[{'name':nf,'state':{'running':{'startedAt':stamp(nf)}}}]}}]}))
-elif 'delete' in a:
- nf=a[a.index('delete')+1].split('/')[1].split('-')[0]
- (p/(nf+'-reset')).touch()
- with (p/'core-events').open('a') as f:f.write(nf+'\\n')
-elif 'logs' in a:
- for last in (241,242,243,245):print(f'Received PFCP Association Setup Accepted Response from UPF[10.100.50.{last}]')
-else:sys.exit(2)
-""")
- (p/'microk8s').chmod(0o755)
- result=subprocess.run(['bash',str(core),'check'],env=env,capture_output=True,text=True)
- assert result.returncode!=0 and 'SMF restarted after AMF' in result.stderr,result
- print('PASS stale Core context is detected',flush=True)
- result=subprocess.run(['bash',str(core),'reset'],env=env,capture_output=True,text=True)
- assert result.returncode==0,(result.stdout,result.stderr)
- assert (p/'core-events').read_text()=='smf\namf\n'
- print('PASS Core reset order and ready/PFCP checks',flush=True)
+''')
+        for name in ('ip', 'fake-ue'):
+            (self.root / name).chmod(0o755)
+
+    def start(self, ns, mode='ready', timeout=2):
+        env = dict(os.environ, PATH=self.tmp.name + ':' + os.environ['PATH'],
+                   TEST_ROOT=self.tmp.name, TEST_MODE=mode)
+        process = subprocess.Popen(
+            ['bash', str(self.root / 'run.sh'), str(self.root / 'fake-ue'),
+             str(self.root / (ns + '.conf')), str(timeout)],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.processes.append(process)
+        return process
+
+    def finish(self, process):
+        stdout, stderr = process.communicate(timeout=12)
+        return process.returncode, stdout, stderr
+
+    def wait_file(self, name):
+        deadline = time.monotonic() + 5
+        while not (self.root / name).exists():
+            if time.monotonic() >= deadline:
+                self.fail('Missing ' + name)
+            time.sleep(0.05)
+
+    def stop_processes(self):
+        for process in self.processes:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.communicate(timeout=8)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate(timeout=2)
+        for path in self.root.glob('pid-*'):
+            try:
+                os.kill(int(path.read_text()), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+    def test_two_namespaces_get_independent_main_defaults(self):
+        one = self.start('ue1')
+        two = self.start('ue2')
+        for process in (one, two):
+            code, stdout, stderr = self.finish(process)
+            self.assertEqual(code, 0, (stdout, stderr))
+            self.assertIn('UE network ready', stdout)
+        events = (self.root / 'events').read_text()
+        for ns, address in (('ue1', '10.60.0.1'), ('ue2', '10.60.128.1')):
+            self.assertIn('ip netns add ' + ns, events)
+            self.assertIn('ip -n ' + ns + ' link set lo up', events)
+            self.assertEqual((self.root / ('route-' + ns)).read_text().strip(),
+                             'route replace default dev tun_srsue src ' + address)
+        self.assertNotIn('table 100', events)
+
+    def test_replaces_self_gateway_without_touching_other_namespace(self):
+        (self.root / 'ns-ue1').touch()
+        (self.root / 'route-ue1').write_text('default via 10.60.0.1 dev tun_srsue')
+        (self.root / 'route-ue2').write_text('other UE route')
+        code, stdout, stderr = self.finish(self.start('ue1'))
+        self.assertEqual(code, 0, (stdout, stderr))
+        self.assertNotIn('via', (self.root / 'route-ue1').read_text())
+        self.assertEqual((self.root / 'route-ue2').read_text(), 'other UE route')
+
+    def test_existing_tun_is_protected(self):
+        (self.root / 'ns-ue1').touch()
+        (self.root / 'tun-ue1').touch()
+        code, _, stderr = self.finish(self.start('ue1'))
+        self.assertNotEqual(code, 0)
+        self.assertIn('already exists', stderr)
+        self.assertFalse((self.root / 'pid-ue1').exists())
+
+    def test_duplicate_launcher_is_rejected(self):
+        first = self.start('ue1', mode='hold')
+        self.wait_file('tun-ue1')
+        code, _, stderr = self.finish(self.start('ue1'))
+        self.assertNotEqual(code, 0)
+        self.assertIn('already managed', stderr)
+        self.assertIsNone(first.poll())
+
+    def test_missing_pdu_stops_the_child_and_reports_failure(self):
+        code, _, stderr = self.finish(self.start('ue1', mode='no-pdu', timeout=1))
+        self.assertNotEqual(code, 0)
+        self.assertIn('No PDU IPv4', stderr)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.root / 'pid-ue1').read_text()), 0)
+
+    def test_route_failure_stops_the_child_and_reports_failure(self):
+        code, _, stderr = self.finish(self.start('ue2', mode='routefail'))
+        self.assertNotEqual(code, 0)
+        self.assertIn('Route setup failed', stderr)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.root / 'pid-ue2').read_text()), 0)
+
+    def test_stopping_launcher_stops_only_its_ue(self):
+        one = self.start('ue1', mode='hold')
+        two = self.start('ue2', mode='hold')
+        self.wait_file('route-ue1')
+        self.wait_file('route-ue2')
+        one.terminate()
+        self.finish(one)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.root / 'pid-ue1').read_text()), 0)
+        self.assertIsNone(two.poll())
+        os.kill(int((self.root / 'pid-ue2').read_text()), 0)
+
+    def test_makefile_exposes_requested_targets(self):
+        makefile = (BASE / 'Makefile').read_text()
+        targets = set(re.findall(r'^([a-z][a-z0-9_-]*):', makefile, re.MULTILINE))
+        self.assertEqual(targets, {'cp', 'up', 'du', 'ue', 'ue2', 'gnu', 'ue-ping'})
+        self.assertNotIn('CORE_RESET', makefile)
+        self.assertNotIn('ssh ', makefile)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

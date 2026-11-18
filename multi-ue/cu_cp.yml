@@ -1,4 +1,4 @@
-# CU-CP connects to free5GC over N2. E1 and F1-C are local to the UE VM.
+# CU-CP connects to free5GC over N2. E1 and F1-C are local to the ran VM.
 
 cu_cp:
   request_pdu_session_timeout: 20
@@ -6,7 +6,7 @@ cu_cp:
   amf:
     addr: 192.168.56.111
     port: 31412
-    bind_addr: 192.168.56.113
+    bind_addr: 192.168.56.120
     bind_interface: enp0s8
     supported_tracking_areas:
       - tac: 1

@@ -1,4 +1,4 @@
-# CU-UP connects to the UPFs over N3. E1 and F1-U are local to the UE VM.
+# CU-UP connects to the UPFs over N3. E1 and F1-U are local to the ran VM.
 
 cu_up:
   e1ap:
@@ -7,9 +7,9 @@ cu_up:
   ngu:
     socket:
       -
-        bind_addr: 192.168.56.113
+        bind_addr: 192.168.56.120
         bind_interface: enp0s8
-        ext_addr: 192.168.56.113
+        ext_addr: 192.168.56.120
   f1u:
     socket:
       -

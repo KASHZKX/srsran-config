@@ -1,100 +1,116 @@
-# Open-RMF 雙 UE、每台一條 PDU Session
+# ran VM：OCUDU 與雙 UE 切片註冊
 
-OCUDU 使用 release_26_04，UE 使用原生 release_25_10。
-先結束上一輪的兩個 UE、CU-CP、CU-UP、DU 與 GNU Radio。
-從本目錄依序在獨立終端執行，保持程序運行。
-make cp 預設先經 SSH 到 Core，依序重建 SMF、確認四個 UPF 的
-PFCP 關聯，再重建 AMF，避免舊的 AMF Session context 觸發 SMF 崩潰。
-SSH 帳號預設為 ubuntu@192.168.56.111，可用 CORE_SSH 覆寫。
-本機尚未設定免密登入時，SSH 會要求 Core 帳號的密碼。
+CU-CP、CU-UP、DU、GNU Radio 與兩個 srsRAN UE 都在 `ran` 執行，
+讓 radio IQ/ZMQ 留在同一台 VM 的 localhost。`user` 保留 ROS/Gazebo。
+目前第一階段只驗證 N2/N3、雙 UE 註冊、PDU IP 與 namespace default route。
 
-已自行重啟並確認 Core 時，可明確使用 make cp CORE_RESET=0。
-make core-check 只檢查 Core，不會重啟。
-make core-reset 只重啟 SMF、AMF，不修改 Core 程式碼或 Helm 設定。
-這是避開既有 SMF 問題的啟動流程，並未修復 SMF 的空指標錯誤。
-若有 srsue 程序仍在執行，重啟指令會停止並要求先關閉 UE。
+| VM | Host-only `enp0s8` | Internal `enp0s9` |
+| --- | --- | --- |
+| ran | 192.168.56.120/24 | 172.31.252.120/24 |
+| user | 192.168.56.113/24 | 172.31.252.113/24 |
 
-~~~bash
+N2 使用 `192.168.56.120 -> 192.168.56.111:31412/SCTP`；
+CU-UP 的 N3 bind/ext address 為 `192.168.56.120`。
+Internal NIC 維持原位址；本階段不把它移入 UE namespace，也不新增 ROS 應用分流。
+
+## 依賴與啟動
+
+需要目前建置的 OCUDU、`thesis-srsRAN_4G` 及 GNU Radio：
+
+```bash
+sudo apt-get update
+sudo apt-get install --no-install-recommends gnuradio
+```
+
+先確認 Core 的 AMF、SMF 與 UPF 已 Ready，並確認 SMF 的四個 PFCP associations。
+Makefile 提供 `cp`、`up`、`du`、`ue`、`ue2`、`gnu` 啟動，以及 `ue-ping` 連通測試；
+`make cp` 只啟動 CU-CP，不會 SSH 到 Core 或隱藏重啟 SMF/AMF。
+
+在 `~/srsran-config/multi-ue` 的六個獨立終端依序啟動：
+
+```bash
 make cp
 make up
 make du
 make gnu
 make ue
 make ue2
-~~~
+```
 
-GNU Radio 用既有 multi_ue_scenario.grc 將兩個 UE 接到同一小區。
-重新註冊或任一 UE release 後，需完整結束並重啟六個元件，
-讓 CU、DU、UE 與 GNU Radio 的 ZMQ 狀態一致。
-兩台 UE 都要啟動，不要等第一台完成連線才啟動第二台。
-一般重新開始仍用 make cp 的預設 Core 重啟流程。
+兩台 UE 要及時都啟動，不要等 UE1 註冊完成後才啟動 UE2。
+重新註冊或任一 UE release 時，先用各終端 Ctrl+C 完整結束六個元件，再依序全部啟動，
+避免沿用不一致的 GNU Radio/ZMQ 狀態。既有 Core session 故障應先從 Core 日誌處理；
+namespace 與 default route 無法修復 SMF 崩潰或 NAS session rejection。
 
+日誌、PCAP 與產生的 GNU Radio 程式預設存於 `~/srsran-config/.local/multi-ue/`，
+避免改寫 Git 追蹤中的舊 PCAP。可用 `RUN_DIR=/absolute/path` 改成其他獨立目錄。
+GNU Radio 可保持正常使用者執行，CU/DU 與 UE 由各 target 使用 sudo 啟動。
 
-| 元件 | IMSI 尾碼 | S-NSSAI | DNN | namespace | TUN |
-| --- | --- | --- | --- | --- | --- |
-| UE1，eMBB Camera | 001 | 1:010203 | internet | ue1 | tun_srsue_pdu1 |
-| UE2，URLLC RMF 控制 | 002 | 2:112233 | internet2 | ue1 | tun_srsue_pdu2 |
+## 獨立 namespace 與路由
 
-這是兩個 srsue 程序、兩個 IMSI，每台 UE 只建立自己的 PSI 1。
-兩個程序共用網路 namespace，各自建立不同的 TUN。
-TUN 尾碼沿用 Open-RMF 現有介面名稱，對應兩個 UE。
+| target | IMSI 尾碼 | S-NSSAI | DNN | namespace | TUN | 預期 PDU pool |
+| --- | --- | --- | --- | --- | --- | --- |
+| make ue | 001 | 1:010203 | internet | ue1 | tun_srsue | 10.60.0.0/17 |
+| make ue2 | 002 | 2:112233 | internet2 | ue2 | tun_srsue | 10.60.128.0/17 |
 
-make ue 與 make ue2 會以鎖避免同時建立 namespace 的競態，
-並自動啟用 ue1 的 loopback。取得各自 TUN IPv4 後，自動設定
-table 1001/1002 的 default route 與來源 IP 規則。
-因此不需要手動執行 ip netns add 或 ue-route-all。
-兩台 UE 共用 namespace，應依來源 IP 選擇 TUN，避免加入兩條
-互相衝突的 main-table default route。未指定來源的應用不保證走哪條 UE，
-應使用來源 IP 綁定或 Open-RMF 的網路配置。
+`run-ue.sh` 先建立該 UE 的 namespace 並啟用 loopback，然後啟動 UE。
+srsUE 的 GW 執行緒依 `[gw] netns` 建立 TUN，RF/ZMQ 留在主 namespace。
+不要把整個 srsUE 程序包進 `ip netns exec`，否則它無法連到 host localhost 的 GNU Radio。
 
-若 90 秒仍未取得 PDU IPv4，啟動器會報錯並停止該 UE，
-可用 UE_ROUTE_TIMEOUT 調整等待時間。
-已有同名 TUN 時會拒絕啟動，以免使用上一個 UE 的介面。
-結束 UE 時會保留共用 namespace 與其他應用的網路物件。
-啟動器會將 Ctrl+C 傳給 srsue，並隨程序結束停止路由監測。
+拿到實際 PDU IPv4 後，啟動器自動設定：
 
-兩條連線建立後，執行下列指令驗證各介面。
-ue-route-all 保留作為手動修復路由的指令，通常不需要另外執行。
+```bash
+# 位址僅為範例，以 Core 實際分配為準。
+sudo ip -n ue1 -4 route replace default dev tun_srsue src 10.60.0.1
+sudo ip -n ue2 -4 route replace default dev tun_srsue src 10.60.128.1
+```
 
-~~~bash
+這會取代同一 main table 中舊的 `default via <自身 PDU IP> dev tun_srsue`。
+PDU IP 是 UE 本身的位址，不能作為下一跳 gateway；只執行 `route del` 仍會缺少 default route。
+兩個 namespace 各自有 default route，不再需要共用 namespace 的 table 1001/1002。
+相同 TUN 名稱因 namespace 不同而互不衝突。
+
+超過預設 90 秒仍無 PDU IP 或 route 設定失敗，啟動器會回報錯誤並停止對應 UE；
+可用 `make ue UE_ROUTE_TIMEOUT=120` 調整。重複啟動同一個 UE／既存 TUN 會被拒絕。
+結束時會停止該 launcher 的 UE 與監測程序，保留 namespace，不影響另一台 UE。
+
+## 驗證
+
+```bash
+sudo ip -n ue1 -4 addr show dev tun_srsue
+sudo ip -n ue2 -4 addr show dev tun_srsue
+sudo ip -n ue1 -4 route
+sudo ip -n ue2 -4 route
 make ue-ping
-make ue2-ping
-~~~
+# 可指定其他目的地：
+make ue-ping PING_DEST=192.168.56.112
+```
 
-IP 以實際建立結果為準，預期池為 eMBB 10.60.0.0/17、
-URLLC 10.60.128.0/17。CU-CP 的 AMF 端點是 192.168.56.111:31412，
-CU-UP N3 是 User VM 的 192.168.56.113。
+需同時看到兩個 UE 的 PDU session establishment accepted、各自 pool 的 IPv4、
+兩個 direct TUN default route，以及 CU-CP 的 AMF 連線／NG Setup 成功。
+只完成 OCUDU 到 AMF 的 NG Setup 並不代表已取得雙 UE PDU IP。
 
-Open-RMF 依 ~/rmf_ws/src/rmf_demos/README.md 進行。
-使用新的 SESSION，Server 上 Camera DN 為 192.168.56.115:5600，
-MEC 為 192.168.56.112，User 的 Fleet Manager 與 relay 使用
-172.31.252.1:22011/22012。make up-mec 的 PDU_IP 請填 UE2
-的 tun_srsue_pdu2 IPv4。User 的 make up-ue 會呼叫
-~/srsran-config/scripts/ue-session-route.sh，以此設定的 TUN 名稱取得 UE2 位址。
+不需 sudo 的 launcher 生命週期測試：
 
-每次重啟 RAN 前，先用 Open-RMF 的 net-down-ue、
-net-down-mec 與 camera-dn-down 撤回前次應用的網路設定。
-一般註冊與 Open-RMF 的清理各由自己的 Makefile 管理。
+```bash
+python3 tests/test-network-lifecycle.py
+```
 
-## 本次 release 原因
+原 `core-session.sh` 與 `../scripts/ue-session-route.sh` 保留歷史檔案，
+本 Makefile 不會呼叫它們。後續若要將 `user` 的 ROS/Camera 導入這兩個獨立 UE，
+必須另外設計 internal link、namespace 與 NAT／routing；舊 RMF 共用 `ue1` 的工具不能直接套用。
 
-2026-11-17 18:33:43 UTC，SMF 清理舊 Session 時，
-SendPfcpSessionDeletionRequest 在 send.go:314 發生 nil pointer panic。
-AMF 隨後紀錄 duplicated PDU session ID、SMF connection refused。
-CU-CP 在 18:34:02–03 等待 20000 ms 仍未完成 PDU 建立後釋放兩台 UE。
-當時 ue1 namespace 已存在，因此 namespace 缺失不是這次 release 原因。
-來源路由是 PDU 成功後的資料面設定，無法解決上述 SMF 崩潰。
+## 2026-11-19 實機驗證
 
-make ue-check 會顯示兩個 TUN 位址、來源規則、table 1001/1002，
-並從兩個 UE 的來源 IP 各測試外網與 MEC。可用
-make ue-check 2>&1 | tee /tmp/dual-ue-network-check.log 保存結果。
-這個檢查不修改路由或重啟任何元件。
+台北時間 02:15（UTC 2026-11-18 18:15），於新 `ran` VM 驗證：
 
-## 實機驗證
+- CU-CP 已連線到 AMF，收到 `NGSetupResponse`。
+- `ue1/tun_srsue` 取得 `10.60.0.1/32`，default 為 `dev tun_srsue src 10.60.0.1`。
+- `ue2/tun_srsue` 取得 `10.60.128.1/32`，default 為 `dev tun_srsue src 10.60.128.1`。
+- 兩台 UE 分別經 TUN Ping `8.8.8.8`，各 3/3 成功，0% 丟包。
+- AMF、SMF 均為 Running、Ready 1/1，該次驗證後 restart count 仍為 0。
+- 8 項免 sudo 的 launcher 測試、三個 OCUDU config dry-run、GNU graph 編譯與 `git diff --check` 通過。
 
-2026-11-17 18:52:58 UTC 的 ue-check 已確認兩台 UE 取得
-10.60.0.1、10.60.128.1，各自使用 table 1001、1002 的來源路由。
-每台 UE 分別 Ping 8.8.8.8 與 192.168.56.112，每組 3/3 成功，
-共 12/12，零丟包。Core 新的 SMF、AMF 容器均無重啟。
-本次驗證範圍為註冊、來源路由及基本連通性，不代表已完成
-iperf 負載或 Open-RMF 應用驗證。
+sudo 安裝與實機啟動／namespace 檢查由使用者執行；此次未修改或重啟 Core。
+實際 namespace 與 Ping 輸出存於 `~/srsran-config/.local/multi-ue/namespace-check.txt`。
+本次範圍為雙切片註冊、配址與基本資料面連通，尚未驗證 ROS/Camera 應用及效能負載。
