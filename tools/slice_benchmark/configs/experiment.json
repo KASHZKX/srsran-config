@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "mec": "192.168.56.112",
+  "camera_dn": "192.168.56.115",
+  "edge": "192.168.56.114",
+  "camera_upf": "192.168.56.99",
+  "embb_pool": "10.60.0.0/17",
+  "urllc_pool": "10.60.128.0/17",
+  "echo_port": 22100,
+  "iperf_port": 5201,
+  "kubectl": [
+    "microk8s",
+    "kubectl"
+  ],
+  "namespace": "free5gc",
+  "upf1_pod": "free5gc-helm-free5gc-upf-upf1-8cd575c86-2pjd8",
+  "upf1_n6_interface": "n6cam",
+  "ssh": {
+    "server": "server",
+    "ran": "ran",
+    "core": "core",
+    "user": "user"
+  },
+  "duration_s": 300,
+  "warmup_s": 30,
+  "cooldown_s": 30,
+  "repetitions": 5,
+  "probe_hz": 10,
+  "request_timeout_s": 5,
+  "max_pending": 64,
+  "thresholds_ms": [
+    10,
+    20,
+    50,
+    100,
+    200,
+    500,
+    1000
+  ],
+  "clock_pair_limit_ms": 1,
+  "capacity_ul_mbps": null,
+  "capacity_dl_mbps": null,
+  "camera_profiles": []
+}

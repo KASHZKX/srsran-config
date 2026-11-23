@@ -114,3 +114,7 @@ python3 tests/test-network-lifecycle.py
 sudo 安裝與實機啟動／namespace 檢查由使用者執行；此次未修改或重啟 Core。
 實際 namespace 與 Ping 輸出存於 `~/srsran-config/.local/multi-ue/namespace-check.txt`。
 本次範圍為雙切片註冊、配址與基本資料面連通，尚未驗證 ROS/Camera 應用及效能負載。
+
+## Benchmark bandwidth: 20 MHz
+
+Experiment DU bandwidth is 20 MHz (15 kHz SCS, 106 PRBs). DU/ZMQ, both UEs and GNU Radio use 23.04 Msps. All A/B/C/D policy files use the same bandwidth and retain their existing slice ratios/priorities. Restart the radio manually, prepare iperf again, and recalibrate TCP capacity before using 0/0.25/0.5C. Historical reference configurations are retained.

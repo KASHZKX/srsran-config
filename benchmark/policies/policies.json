@@ -1,0 +1,70 @@
+{
+  "base": "/home/ubuntu/srsran-config/multi-ue/du_zmq.yml",
+  "base_sha256": "b4d85129b6561badca0860548ce35313cc51ae7e87757fa6928aa971b35c534b",
+  "policies": {
+    "A": {
+      "path": "/home/ubuntu/srsran-config/benchmark/policies/A/du_zmq.yml",
+      "sha256": "5539a9bf270287ef8da51d118ce95a06dd604689db80ce5bca13b4924f720315",
+      "policy": {
+        "embb": [
+          0,
+          100,
+          10
+        ],
+        "urllc": [
+          0,
+          100,
+          10
+        ]
+      }
+    },
+    "B": {
+      "path": "/home/ubuntu/srsran-config/benchmark/policies/B/du_zmq.yml",
+      "sha256": "55663e8797b9426eb94ba62c9c0cf6720cd62d049c1ba3ba570aca81f5b0c9e4",
+      "policy": {
+        "embb": [
+          0,
+          100,
+          10
+        ],
+        "urllc": [
+          0,
+          100,
+          200
+        ]
+      }
+    },
+    "C": {
+      "path": "/home/ubuntu/srsran-config/benchmark/policies/C/du_zmq.yml",
+      "sha256": "409872109ae2d3c0333d516d5a294ab3e0c27dcf9395b0025ea5d1288ca4dea3",
+      "policy": {
+        "embb": [
+          0,
+          50,
+          10
+        ],
+        "urllc": [
+          0,
+          100,
+          10
+        ]
+      }
+    },
+    "D": {
+      "path": "/home/ubuntu/srsran-config/benchmark/policies/D/du_zmq.yml",
+      "sha256": "620641ca01da092973f0bb8c2bbc42bbcb21a9b37ba44e10e72ff2673a04dd69",
+      "policy": {
+        "embb": [
+          0,
+          50,
+          10
+        ],
+        "urllc": [
+          0,
+          100,
+          200
+        ]
+      }
+    }
+  }
+}
