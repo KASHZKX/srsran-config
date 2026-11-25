@@ -77,7 +77,7 @@ def require_ready_radio(cfg, policy=None):
     counts = Counter('gnu' if any(Path(arg).name == 'multi_ue_scenario.py' for arg in r['argv'][1:])
                      else Path(r['argv'][0]).name for r in records)
     if counts != {'ocucp': 1, 'ocuup': 1, 'odu': 1, 'srsue': 2, 'gnu': 1}:
-        raise ValueError('RAN 六個元件尚未完整就緒；請先由你選 1 啟動 RAN')
+        raise ValueError('RAN 六個元件尚未完整就緒；請先由你執行 radio A 啟動 RAN')
     current = active_du()
     if policy is not None and current['policy'] != policy:
         raise ValueError(f'目前政策為 {current["policy"]}，本步要求 {policy}；請先由你重啟 Core／RAN 並選擇正確政策')
@@ -98,7 +98,7 @@ def check_pdu(cfg):
 
 
 class Radio:
-    ORDER = ('cp', 'up', 'du', 'ue', 'ue2', 'gnu')
+    ORDER = ('cp', 'up', 'du', 'gnu', 'ue', 'ue2')
     # Keep the RF graph alive while UE shutdown/deregistration is attempted.
     STOP_ORDER = ('ue2', 'ue', 'gnu', 'du', 'up', 'cp')
 
@@ -113,25 +113,25 @@ class Radio:
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise ValueError('另一個 RAN 選單正在管理 radio；請回到原終端') from exc
+            raise ValueError('另一個 RAN 命令正在管理 radio；請回到原終端') from exc
         pointer = self.control / 'radio.json'
         if pointer.exists():
             prior = json.loads(pointer.read_text())
             old = Run(self.root, prior['run'], 'ran')
             if old.state.get('radio_manager') and old.state.get('processes'):
                 self.run = old
-                print('已讀取上次入口的程序紀錄；由你選 1 重啟，或選 0 停止。不會自動重啟。', flush=True)
+                print('已讀取上次入口的程序紀錄；由你執行 radio-stop 後再 radio A 重啟。不會自動重啟。', flush=True)
 
     def restart(self, policy):
         if self.run is not None:
             self.stop()
         if radio_processes():
-            raise ValueError('仍有未由本入口建立的手動 RAN 程序；請先在舊終端結束它們，再選 1')
+            raise ValueError('仍有未由本入口建立的手動 RAN 程序；請先在舊終端結束它們，再執行 radio A')
         return self.start(policy)
 
     def start(self, policy):
         if os.geteuid() != 0:
-            raise ValueError('RAN 選單請由操作者使用 sudo 執行')
+            raise ValueError('RAN 命令請由操作者使用 sudo 執行')
         if radio_processes():
             raise ValueError('仍有舊 radio 程序；未啟動第二份')
         config = self.repo / 'benchmark/policies' / policy / 'du_zmq.yml'
@@ -141,7 +141,7 @@ class Radio:
         if owner.pw_uid == 0:
             raise ValueError('需要原始一般使用者執行 GNU Radio；請使用 sudo 從 ubuntu 啟動')
         name = fresh_id('radio-' + policy)
-        data_parent = self.repo / '.local/benchmark-radio'
+        data_parent = self.root / 'radio'
         if not data_parent.exists():
             data_parent.mkdir(parents=True, mode=0o755)
             data_parent.chmod(0o755)

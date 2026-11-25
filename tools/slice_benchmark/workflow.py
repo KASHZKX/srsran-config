@@ -42,7 +42,7 @@ def readable_report(directory, repo):
         directory = Path(directory)
         directory.chmod(0o755)
         _readable_export(directory, repo)
-        for name in ('summary.json', 'report.html', 'report.txt'):
+        for name in ('summary.json', 'report.txt'):
             file = directory / name
             file.chmod(0o644)
             _readable_export(file, repo)
@@ -108,7 +108,7 @@ def serve(repo, root, cfg, observer=False):
                 start_services(run, cfg, 1, json_iperf=role == 'server')
             print(f'{role} 已就緒。此終端保持開啟；整批實驗結束時按 Ctrl+C 自動收集與清理。', flush=True)
             if role == 'server':
-                print('RAN 流程：由你先啟動 Core，再選 1 啟動 RAN → 2 準備 iperf → 3 明確開始容量校準。', flush=True)
+                print('RAN 流程：由你先啟動 Core，再執行 radio A 啟動 RAN → 2 準備 iperf → 3 明確開始容量校準。', flush=True)
             print(f'連續觀測 session：{run.name}\n每輪 RAN 有獨立 run ID；echo 依 run token、資源紀錄依時間區間對應。', flush=True)
             while True:
                 live = _alive(run)
@@ -159,7 +159,7 @@ def calibration_signature(repo, cfg, du):
 def load_calibration(control, repo=None, cfg=None, du=None):
     file = Path(control) / 'calibration.json'
     if not file.exists():
-        raise ValueError('尚未校準容量；先選 2 準備，再選 3 開始 A 的 UL/DL 容量校準')
+        raise ValueError('尚未校準容量；先執行 prepare 準備，再執行 calibrate 開始 A 的 UL/DL 容量校準')
     result = json.loads(file.read_text())
     if repo is not None and result['signature'] != calibration_signature(repo, cfg, du):
         raise ValueError('無線／UE／路徑配置與校準時不同，請回政策 A 重新校準')
@@ -187,18 +187,18 @@ def prepare_iperf(repo, cfg, control):
     atomic_json(Path(control) / 'iperf-preparation.json', record)
     print(f'本機 iperf 準備完成：政策 {du["policy"]}；UE1={du["pdu"]["embb"]}；UE2={du["pdu"]["urllc"]}', flush=True)
     print(f'Server 端點 {cfg["camera_dn"]}:{cfg["iperf_port"]} 請另以 serve 保持服務。此步未啟動 iperf client，也未探測 Server 可達性。', flush=True)
-    print('需要測量時，再由你選 3 開始容量校準，或選 4 開始單輪。', flush=True)
+    print('需要測量時，再由你執行 calibrate 開始容量校準，或執行 trial 或 batch 開始單輪。', flush=True)
     return record
 
 
 def require_iperf_preparation(control, repo, cfg, du):
     file = Path(control) / 'iperf-preparation.json'
     if not file.exists():
-        raise ValueError('尚未準備 iperf；先選 2。本步不會自動啟動 RAN 或 iperf')
+        raise ValueError('尚未準備 iperf；先執行 prepare。本步不會自動啟動 RAN 或 iperf')
     record = json.loads(file.read_text())
     identity = _preparation_identity(repo, cfg, du)
     if any(record.get(key) != value for key, value in identity.items()):
-        raise ValueError('RAN／PDU／配置已變更；請重新選 2 準備 iperf，再決定是否開始測量')
+        raise ValueError('RAN／PDU／配置已變更；請重新執行 prepare 準備 iperf，再決定是否開始測量')
     return record
 
 
@@ -249,7 +249,7 @@ def calibrate(repo, root, cfg, control):
             atomic_json(Path(control) / 'calibration.json', result)
             success = True
             print(f'\n校準完成：UL C={result["capacity_ul_mbps"]:.3f} Mbps；DL C={result["capacity_dl_mbps"]:.3f} Mbps。', flush=True)
-            print('下一步：由你選 4 做單輪。換政策時由你重啟 Core／RAN；四政策沿用此組容量。', flush=True)
+            print('下一步：由你執行 trial 或 batch 做單輪。換政策時由你重啟 Core／RAN；四政策沿用此組容量。', flush=True)
             return result
     except BaseException as exc:
         atomic_json(run.directory / 'failure.json', {'error': str(exc), 'interrupted': isinstance(exc, KeyboardInterrupt)})
@@ -261,7 +261,7 @@ def calibrate(repo, root, cfg, control):
                          'calibration': str(Path(control) / 'calibration.json')})
 
 
-def trial(repo, root, cfg, control, policy, direction, factor, seconds=None, warmup=None, context=None):
+def trial(repo, root, cfg, control, policy, direction, factor, seconds=None, warmup=None, context=None, strict_report=False):
     from argparse import Namespace
     from .cli import condition
     require_host('ran')
@@ -276,6 +276,7 @@ def trial(repo, root, cfg, control, policy, direction, factor, seconds=None, war
     name = fresh_id(f'trial-{policy}-{direction}-{str(factor).replace(".","p")}')
     run = Run(root, name, 'ran')
     archive = None
+    measurement_finished = False
     try:
         with run.lock():
             setup(run, cfg, 1)
@@ -291,6 +292,7 @@ def trial(repo, root, cfg, control, policy, direction, factor, seconds=None, war
             print(f'\n開始 {name}\n政策 {policy} / {direction.upper()} / {factor:g}C = {bitrate:.3f} Mbps', flush=True)
             print(f'暖機 {warming:g}s + 量測 {duration:g}s + 冷卻 {cfg["cooldown_s"]:g}s；結束後自動報告與清理。', flush=True)
             condition(args, cfg, run)
+            measurement_finished = True
     except BaseException as exc:
         atomic_json(run.directory / 'failure.json', {'error': str(exc), 'interrupted': isinstance(exc, KeyboardInterrupt)})
         raise
@@ -299,9 +301,15 @@ def trial(repo, root, cfg, control, policy, direction, factor, seconds=None, war
         report_dir = archive.parent / (run.name + '-report')
         try:
             result = write_report([archive], report_dir)
+            if strict_report and measurement_finished:
+                probes = result['reports'][0]['probes']
+                if not {'embb', 'urllc'} <= set(probes) or any(p['status'] == 'incomplete' for p in probes.values()):
+                    raise ValueError('本輪量測紀錄不完整')
             readable_report(report_dir, repo)
             atomic_json(Path(control) / 'last-result.json', {'kind': 'trial', 'archive': str(archive),
                          'report': str(report_dir), 'run': run.name})
         except (ValueError, OSError) as exc:
+            if strict_report and measurement_finished:
+                raise
             print(f'原始資料已保留；本輪尚無完整報告：{exc}', flush=True)
     return archive

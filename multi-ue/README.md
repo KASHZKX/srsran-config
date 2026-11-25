@@ -118,3 +118,5 @@ sudo 安裝與實機啟動／namespace 檢查由使用者執行；此次未修�
 ## Benchmark bandwidth: 20 MHz
 
 Experiment DU bandwidth is 20 MHz (15 kHz SCS, 106 PRBs). DU/ZMQ, both UEs and GNU Radio use 23.04 Msps. All A/B/C/D policy files use the same bandwidth and retain their existing slice ratios/priorities. Restart the radio manually, prepare iperf again, and recalibrate TCP capacity before using 0/0.25/0.5C. Historical reference configurations are retained.
+
+For the 20 MHz cell, explicitly set both UEs to dl_nr_arfcn=368500 and ssb_nr_arfcn=367450 (SSB center 1837.250 MHz), as derived by the DU with coreset0_index=6. The srsUE default 368410 belongs to the previous 10 MHz setup and cannot find this SSB.

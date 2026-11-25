@@ -1,6 +1,5 @@
 """Human-readable results from local records; never changes original measurements."""
 from collections import Counter
-import html
 import io
 import json
 import math
@@ -273,65 +272,23 @@ def _number(value):
     return '—' if value is None else f'{value:.2f}'
 
 
+def _rate(value):
+    return f'{value * 100:.1f}%'
+
+
 def text_report(result):
-    lines = []
-    if result.get('comparisons'):
-        lines.append('=== 同方向、同絕對負載的政策比較 ===')
-        for group in result['comparisons']:
-            lines.append(f'{group["slice"]} / {group["direction"].upper()} / {group["offered_mbps"]:g} Mbps')
-            for row in group['contrasts']:
-                interval = '未輸出' if row['ci95_ms'] is None else f'[{row["ci95_ms"][0]:.2f}, {row["ci95_ms"][1]:.2f}] ms'
-                lines.append(f'  {row["label"]}: 平均輪次 p95 差 {_number(row["estimate_ms"])} ms；95%區間 {interval}；{row["interpretation"]}')
+    blocks = []
     for report in result['reports']:
         m = report['manifest']
-        lines += ['', f'輪次 {report["run"]} | 政策 {m.get("policy")} | {m.get("direction", "").upper()} | 負載 {m.get("offered_mbps", 0):g} Mbps']
-        if report.get('load_delivery'):
-            load = report['load_delivery']
-            lines.append(f'  eMBB 實收 {_number(load["received_mbps"])} Mbps；UDP loss={_number(load["lost_percent"])}%；jitter={_number(load["jitter_ms"])} ms（整段負載統計）')
+        lines = [f'{report["run"]} | 政策 {m.get("policy")} | {m.get("direction", "").upper()} | 負載 {m.get("offered_mbps", 0):g} Mbps']
         for name, probe in report['probes'].items():
-            t, measure = probe['total'], probe['phases']['measure']
+            measure = probe['phases']['measure']
             rtt = measure['successful_rtt_ms']
-            state = {'complete': '紀錄完整', 'complete_with_failures': '紀錄完整，但有失敗／漏送', 'incomplete': '紀錄不完整'}[probe['status']]
-            lines += [f'  {name}: {state}；全階段回覆 {t["reply"]}/{t["sent"]}；逾時 {t["timeout"]}；錯誤 {t["error"]}；未送 {t["unsent"]}',
-                      f'    量測區間 {measure["reply"]}/{measure["sent"]}；RTT p50={_number(rtt["p50"])} ms，p95={_number(rtt["p95"])} ms，最大={_number(rtt["max"])} ms']
-            over = [f'{r["threshold_ms"]}ms: {r["per_sent"]*100:.1f}%' for r in measure['thresholds'] if r['per_sent'] is not None]
-            lines.append('    超標率（以已送為分母） ' + ' / '.join(over))
-            lines.extend('    注意：' + issue for issue in probe['issues'])
-        lines += ['  判讀：回覆完整只表示本輪連通／量測成功；不能據此宣稱 URLLC 達標或某政策較好。',
-                  '  單向延遲：未認證，不納入結論。']
-    lines += ['', result['threshold_note']]
-    return '\n'.join(lines)
-
-
-def html_report(result):
-    escape = html.escape
-    sections = []
-    for group in result.get('comparisons', []):
-        rows = ''
-        for row in group['contrasts']:
-            interval = '輪次不足，未輸出' if row['ci95_ms'] is None else f'[{row["ci95_ms"][0]:.2f}, {row["ci95_ms"][1]:.2f}]'
-            rows += f'<tr><td>{escape(row["label"])}</td><td>{_number(row["estimate_ms"])}</td><td>{interval}</td><td>{escape(row["interpretation"])}</td></tr>'
-        policies = ''.join(f'<tr><td>{name}</td><td>{p["rounds"]}</td><td>{_number(p["mean_round_p95_ms"])}</td><td>{p["mean_unfinished_fraction"]*100:.2f}%</td><td>{_number(p["mean_received_mbps"])}</td></tr>' for name,p in sorted(group['policy_summary'].items()))
-        sections.append(f'<section><h2>政策比較：{escape(group["slice"])} / {escape(group["direction"].upper())} / {group["offered_mbps"]:g} Mbps</h2><table><tr><th>政策</th><th>輪次</th><th>平均輪次p95 ms</th><th>未完成服務</th><th>eMBB實收Mbps</th></tr>{policies}</table><table><tr><th>比較</th><th>p95差 ms</th><th>95%區間 ms</th><th>判讀</th></tr>{rows}</table><p class="note">{escape(group["metric"])}。{escape(group["ci_method"])}。</p></section>')
-    for report in result['reports']:
-        m = report['manifest']
-        blocks = []
-        for name, probe in report['probes'].items():
-            p = probe['phases']['measure']
-            t = probe['total']
-            rtt = p['successful_rtt_ms']
-            rows = ''.join(f'<tr><td>{r["threshold_ms"]} ms</td><td>{r["known_exceeded"]}/{p["sent"]}</td><td>{_number(r["per_sent"]*100) if r["per_sent"] is not None else "—"}%</td></tr>' for r in p['thresholds'])
-            blocks.append(f'''<article><h3>{escape(name)}</h3><p class="kpi">量測區間回覆 {p['reply']} / {p['sent']}</p>
-<p>全階段回覆 {t['reply']}/{t['sent']}；逾時 {t['timeout']}；錯誤 {t['error']}；未送 {t['unsent']}。</p>
-<table><tr><th>RTT 中位數</th><th>p95</th><th>最大值</th></tr><tr><td>{_number(rtt['p50'])} ms</td><td>{_number(rtt['p95'])} ms</td><td>{_number(rtt['max'])} ms</td></tr></table>
-<p>中位數表示一半有效回覆不超過此值；p95 表示約95%有效回覆不超過此值。失敗樣本另列，不藏在成功延遲分布中。</p>
-<table><tr><th>分析門檻</th><th>已知超標／已送</th><th>比例</th></tr>{rows}</table>
-<p>全部排程的未完成服務比例：{_number(p['unfinished_per_scheduled']*100) if p['unfinished_per_scheduled'] is not None else '—'}%。</p>
-<p class="note">{escape('；'.join(probe['issues']) or report['sample_note'])}</p></article>''')
-        sections.append(f'''<section><h2>{escape(report['run'])}</h2><p>政策 {escape(str(m.get('policy')))} · {escape(str(m.get('direction','')).upper())} · 背景目標 {m.get('offered_mbps',0):g} Mbps</p>
-<div class="grid">{''.join(blocks)}</div><p class="note">單向延遲未認證。單輪不作政策效果判定；比較政策必須固定負載、方向及其他條件，並以獨立輪次統計。</p></section>''')
-    return '''<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>切片實驗結果</title><style>
-body{font:16px/1.65 system-ui,sans-serif;background:#f3f5f8;color:#172332;margin:0;padding:28px;max-width:1280px;margin:auto}h1,h2,h3{line-height:1.3}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:20px}section{margin:28px 0}article{background:white;border:1px solid #d8e0e8;border-radius:12px;padding:22px}.kpi{font-size:24px;font-weight:650}table{border-collapse:collapse;width:100%;margin:16px 0}td,th{padding:8px;border-bottom:1px solid #d8e0e8;text-align:left}.note{color:#566474}header{background:#173650;color:white;border-radius:12px;padding:24px}</style><header><h1>切片實驗結果</h1><p>先看回覆是否完整，再看 RTT 分布及超標比例。</p></header>''' + ''.join(sections) + '<p class="note">' + escape(result['threshold_note']) + '</p></html>'
+            lines.append(f'{name}: {measure["reply"]}/{measure["sent"]}；RTT p50={_number(rtt["p50"])} ms，p95={_number(rtt["p95"])} ms，max={_number(rtt["max"])} ms')
+            over = [f'{r["threshold_ms"]:g}ms: {_rate(r["per_sent"])}' for r in measure['thresholds'] if r['per_sent'] is not None]
+            lines.append('超標率（以已送為分母） ' + ' / '.join(over))
+        blocks.append('\n'.join(lines))
+    return '\n\n'.join(blocks)
 
 
 def write_report(paths, output):
@@ -339,8 +296,8 @@ def write_report(paths, output):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     atomic_json(output / 'summary.json', result)
-    (output / 'report.html').write_text(html_report(result), encoding='utf-8')
+    (output / 'report.html').unlink(missing_ok=True)
     (output / 'report.txt').write_text(text_report(result), encoding='utf-8')
     print(text_report(result), flush=True)
-    print(f'\n易讀報告：{output / "report.html"}\n文字報告：{output / "report.txt"}', flush=True)
+    print(f'\n文字報告：{output / "report.txt"}', flush=True)
     return result

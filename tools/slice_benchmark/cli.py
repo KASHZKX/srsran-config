@@ -19,7 +19,7 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='command', required=True)
     p.add_argument('--config')
-    p.add_argument('--root', default='/var/tmp/slice-benchmark')
+    p.add_argument('--root', default='/home/ubuntu/slice-benchmark')
     sub.add_parser('config-init').add_argument('--output', required=True)
     d = sub.add_parser('doctor')
     d.add_argument('--role', choices=ROLES, required=True)
@@ -79,9 +79,27 @@ def parser():
     q.add_argument('--output', required=True)
     sub.add_parser('serve', help='Server：一次啟動服務，Ctrl+C 自動收集清理')
     sub.add_parser('observe', help='Core/User：連續觀測，Ctrl+C 自動收集清理')
-    sub.add_parser('console', help='RAN：政策、容量校準、量測與報告選單')
-    sub.add_parser('prepare-iperf', help='RAN：只檢查本機與記錄 UE IP，不產生 iperf 流量')
+    q = sub.add_parser('radio', aliases=['radio-start'], help='背景啟動RAN六元件')
+    q.add_argument('policy', nargs='?', choices=POLICIES, default='A')
+    sub.add_parser('radio-stop', help='停止本工具管理的RAN')
+    sub.add_parser('radio-status', help='查看RAN管理狀態')
+    q = sub.add_parser('trial', help='單輪量測，例如 trial A ul 0.25')
+    q.add_argument('policy', nargs='?', choices=POLICIES, default='A')
+    q.add_argument('direction', nargs='?', choices=('ul','dl'), default='ul')
+    q.add_argument('factor', nargs='?', type=float, choices=LOAD_FACTORS, default=0)
+    q.add_argument('--seconds', type=positive)
+    q.add_argument('--warmup', type=float)
+    sub.add_parser('prepare', aliases=['prepare-iperf'], help='RAN：只檢查本機與記錄 UE IP，不產生 iperf 流量')
     sub.add_parser('calibrate', help='RAN：政策 A 的 UL/DL 各三次60秒容量校準')
+    q = sub.add_parser('batch', help='同政策依序執行0/0.25/0.5C，可指定輪數')
+    q.add_argument('policy_pos', nargs='?', choices=POLICIES)
+    q.add_argument('direction_pos', nargs='?', choices=('ul','dl'))
+    q.add_argument('rounds_pos', nargs='?', type=int)
+    q.add_argument('--policy', choices=POLICIES)
+    q.add_argument('--direction', choices=('ul','dl'))
+    q.add_argument('--rounds', type=int)
+    q.add_argument('--seconds', type=positive)
+    q.add_argument('--warmup', type=float)
     q = sub.add_parser('report', help='讀取既有封存檔，輸出中文分析')
     q.add_argument('--archive', nargs='+', required=True)
     q.add_argument('--output')
@@ -142,12 +160,13 @@ def condition(args, cfg, run):
         raise ValueError('this run already contains a condition; choose a fresh run id')
     atomic_json(target, manifest)
     started = []
+    children = {}
     try:
         if args.stage == 1:
             for ns, name, dest, pool in (('ue1', 'embb', cfg['camera_dn'], cfg['embb_pool']),
                                         ('ue2', 'urllc', cfg['mec'], cfg['urllc_pool'])):
                 source = pdu(ns, pool)
-                run.spawn('probe-' + name, ['ip', 'netns', 'exec', ns,
+                children['probe-' + name] = run.spawn('probe-' + name, ['ip', 'netns', 'exec', ns,
                           *tool_command('udp', '--run', run.name, '--slice', name,
                             '--host', dest, '--bind', source, '--port', cfg['echo_port'],
                             '--seconds', duration, '--warmup', warmup, '--cooldown', cfg['cooldown_s'],
@@ -162,27 +181,23 @@ def condition(args, cfg, run):
                         '-t', str(math.ceil(warmup + duration)), '-J', '--get-server-output']
                 if args.direction == 'dl':
                     argv.append('-R')
-                run.spawn('background', argv, run.directory / 'iperf-client.json')
+                children['background'] = run.spawn('background', argv, run.directory / 'iperf-client.json')
                 started.append('background')
         else:
             if not args.status_url:
                 raise ValueError('stage 2 requires the actual UE2 --status-url')
-            run.spawn('http-probe', tool_command('http', '--run', run.name, '--url', args.status_url,
+            children['http-probe'] = run.spawn('http-probe', tool_command('http', '--run', run.name, '--url', args.status_url,
                       '--seconds', duration, '--warmup', warmup, '--cooldown', cfg['cooldown_s'],
                       '--rate', cfg['probe_hz'],
                       '--timeout', cfg['request_timeout_s'], '--max-pending', cfg['max_pending'],
                       '--output', run.directory / 'http-status.jsonl'), run.directory / 'http-status.console')
             started.append('http-probe')
-        until = time.monotonic() + warmup + duration + cfg['cooldown_s'] + cfg['request_timeout_s'] + 1
-        while time.monotonic() < until:
-            time.sleep(.2)
-        for name in started:
-            record = run.state['processes'][name]
-            if record['start'] and identity(record['pid']) == record['start']:
-                raise RuntimeError(f'{name} has not finished by its absolute run deadline')
+        def validate(name):
             if name.startswith('probe-') or name == 'http-probe':
                 from .common import read_rows
                 filename = 'http-status.jsonl' if name == 'http-probe' else name + '.jsonl'
+                if not (run.directory / filename).is_file():
+                    raise RuntimeError(f'{name} did not create a measurement file')
                 rows = list(read_rows(run.directory / filename))
                 if not rows or rows[-1].get('event') != 'finished':
                     raise RuntimeError(f'{name} did not write a completed measurement')
@@ -190,31 +205,70 @@ def condition(args, cfg, run):
                 result = json.loads((run.directory / 'iperf-client.json').read_text())
                 if result.get('error'):
                     raise RuntimeError('iperf3 failed: ' + result['error'])
-        run.stop(started)
+
+        checked = set()
+        until = time.monotonic() + warmup + duration + cfg['cooldown_s'] + cfg['request_timeout_s'] + 1
+        while time.monotonic() < until:
+            for name, child in children.items():
+                if name in checked:
+                    continue
+                code = child.poll()
+                if code is not None:
+                    if code != 0:
+                        raise RuntimeError(f'{name} exited ({code}); measurement stopped')
+                    validate(name)
+                    checked.add(name)
+            for name, record in run.state['processes'].items():
+                if name not in started and not (record['start'] and identity(record['pid']) == record['start']):
+                    raise RuntimeError(f'{name} stopped unexpectedly')
+            if len(checked) == len(started):
+                break
+            time.sleep(.2)
+        if len(checked) != len(started):
+            raise RuntimeError('measurement processes exceeded their absolute deadline')
     finally:
         run.stop(started)
 
 
 def main():
     args = parser().parse_args()
+    if args.command == 'batch':
+        args.policy = args.policy or args.policy_pos or 'A'
+        args.direction = args.direction or args.direction_pos or 'ul'
+        args.rounds = args.rounds if args.rounds is not None else (args.rounds_pos if args.rounds_pos is not None else 3)
     try:
         if args.command == 'report':
             from .report import write_report
             write_report(args.archive, args.output or (str(args.archive[0]) + '-report'))
             return
         config_path = args.config
-        if config_path is None and args.command in ('serve', 'observe', 'console', 'prepare-iperf', 'calibrate'):
+        if config_path is None and args.command in ('serve', 'observe', 'radio', 'radio-start', 'radio-stop', 'radio-status', 'trial', 'prepare', 'prepare-iperf', 'calibrate', 'batch'):
             config_path = Path(__file__).parent / 'configs/experiment.json'
         cfg = load(config_path)
-        if args.command in ('serve', 'observe', 'console', 'prepare-iperf', 'calibrate'):
+        if args.command in ('serve', 'observe', 'radio', 'radio-start', 'radio-stop', 'radio-status', 'trial', 'prepare', 'prepare-iperf', 'calibrate', 'batch'):
             from .workflow import serve, calibrate, control_directory, prepare_iperf
             repo = Path(__file__).resolve().parents[2]
             if args.command in ('serve', 'observe'):
                 serve(repo, args.root, cfg, observer=args.command == 'observe')
-            elif args.command == 'console':
-                from .console import console
-                console(repo, args.root, cfg)
-            elif args.command == 'prepare-iperf':
+            elif args.command in ('radio', 'radio-start', 'radio-stop', 'radio-status'):
+                from .radio_control import radio_start, radio_stop, radio_status
+                control = control_directory(args.root)
+                if args.command in ('radio', 'radio-start'):
+                    radio_start(repo, args.root, cfg, control, args.policy)
+                elif args.command == 'radio-stop':
+                    radio_stop(repo, args.root, cfg, control)
+                else:
+                    radio_status(control)
+            elif args.command == 'trial':
+                from .workflow import trial
+                trial(repo, args.root, cfg, control_directory(args.root), args.policy,
+                      args.direction, args.factor, args.seconds, args.warmup, strict_report=True)
+            elif args.command == 'batch':
+                from .batch import run_batch
+                if not run_batch(repo, args.root, cfg, control_directory(args.root), args.policy,
+                                 args.direction, args.rounds, args.seconds, args.warmup):
+                    raise SystemExit(1)
+            elif args.command in ('prepare', 'prepare-iperf'):
                 prepare_iperf(repo, cfg, control_directory(args.root))
             else:
                 calibrate(repo, args.root, cfg, control_directory(args.root))
@@ -303,7 +357,9 @@ def main():
                 else:
                     raise ValueError('TCP calibration is manual: see RUNBOOK.zh-TW.md; no hidden process launch')
     except KeyboardInterrupt:
-        pass
+        if args.command == 'batch':
+            print('實驗中斷，錯誤', flush=True)
+            raise SystemExit(1)
     except (ValueError, RuntimeError, OSError) as exc:
-        print(f'slice-benchmark: {exc}', file=sys.stderr)
+        print('實驗中斷，錯誤' if args.command == 'batch' else f'slice-benchmark: {exc}', file=sys.stderr)
         raise SystemExit(1)

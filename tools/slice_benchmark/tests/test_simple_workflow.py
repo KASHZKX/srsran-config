@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from slice_benchmark.report import analyze_probe, compare_policies, write_report
 from slice_benchmark.workflow import receiver_capacity, calibrate, prepare_iperf, require_iperf_preparation
 from slice_benchmark.radio import Radio, fresh_id
-from slice_benchmark.console import build_matrix
+from slice_benchmark.plan import build_matrix
 from slice_benchmark.lifecycle import Run, identity
 
 
@@ -114,7 +114,8 @@ class Reports(unittest.TestCase):
                 result=write_report([source],Path(tmp)/'report')
             self.assertEqual(source.read_bytes(),before)
             self.assertFalse(result['reports'][0]['one_way_validated'])
-            self.assertIn('失敗樣本另列',(Path(tmp)/'report/report.html').read_text())
+            self.assertFalse((Path(tmp)/'report/report.html').exists())
+            self.assertIn('embb: 1/2；RTT p50=20.00 ms',(Path(tmp)/'report/report.txt').read_text())
 
     def test_comparison_uses_rounds_and_requires_five(self):
         reports=[]
@@ -218,7 +219,7 @@ class Management(unittest.TestCase):
                  patch('slice_benchmark.radio.time.sleep'), patch('builtins.print'):
                 radio=Radio(repo,Path(tmp)/'runtime',control,{})
                 radio.start('B')
-                self.assertEqual([r[0] for r in calls],['cp','up','du','ue','ue2','gnu'])
+                self.assertEqual([r[0] for r in calls],['cp','up','du','gnu','ue','ue2'])
                 self.assertTrue(all('SUDO=' in r[1] for r in calls))
                 self.assertTrue(any(x.startswith('CONFIG_DIR=') and '/B' in x for x in calls[2][1]))
                 self.assertEqual(next(r[2]['user'] for r in calls if r[0]=='gnu'),1000)
@@ -247,40 +248,15 @@ class ManualWorkflow(unittest.TestCase):
             self.assertEqual(require_iperf_preparation(tmp,tmp,cfg,du),record)
             for field,value in [('pid',124),('process_start','start-2'),('pdu',{'embb':'10.60.0.2','urllc':'10.60.128.1'})]:
                 changed=copy.deepcopy(du); changed[field]=value
-                with self.assertRaisesRegex(ValueError,'重新選 2'):
+                with self.assertRaisesRegex(ValueError,'重新執行 prepare'):
                     require_iperf_preparation(tmp,tmp,cfg,changed)
-
-    def test_menu_only_restarts_radio_on_explicit_option_one(self):
-        import importlib
-        module=importlib.import_module('slice_benchmark.console')
-        for action in ('1','2','3','4','5'):
-            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp, \
-                 patch.object(module,'require_host'), patch.object(module.os,'geteuid',return_value=0), \
-                 patch.object(module,'control_directory',return_value=Path(tmp)), \
-                 patch.object(module,'Radio') as radio_class, \
-                 patch.object(module,'active_du',return_value={'policy':'A'}), \
-                 patch.object(module,'require_ready_radio',return_value={}), \
-                 patch.object(module,'require_iperf_preparation'), \
-                 patch.object(module,'load_calibration',side_effect=ValueError('not calibrated')), \
-                 patch.object(module,'prepare_iperf') as prepare, patch.object(module,'calibrate') as calibration, \
-                 patch.object(module,'run_trial') as measurement, patch.object(module,'matrix_plan') as matrix, \
-                 patch('builtins.input',side_effect=([action,'A','0'] if action=='1' else [action,'','0'] if action=='5' else [action,'0'])), \
-                 patch('builtins.print'):
-                module.console(tmp,tmp,{'repetitions':5})
-                radio=radio_class.return_value
-                self.assertEqual(radio.restart.call_count,1 if action=='1' else 0)
-                self.assertEqual(prepare.call_count,1 if action=='2' else 0)
-                self.assertEqual(calibration.call_count,1 if action=='3' else 0)
-                self.assertEqual(measurement.call_count,1 if action=='4' else 0)
-                self.assertEqual(matrix.call_count,1 if action=='5' else 0)
-                radio.start.assert_not_called()
 
     def test_matrix_creation_only_writes_plan_and_fixes_absolute_load(self):
         import importlib
-        module=importlib.import_module('slice_benchmark.console')
+        module=importlib.import_module('slice_benchmark.plan')
         with tempfile.TemporaryDirectory() as tmp, patch.object(module,'require_ready_radio',return_value={}), \
              patch.object(module,'load_calibration',return_value={'run':'cal-1','signature':'fixed','capacity_ul_mbps':10,'capacity_dl_mbps':20}), \
-             patch.object(module,'trial') as measurement, patch.object(module,'Radio') as radio, patch('builtins.print'):
+             patch('builtins.print'):
             path=module.matrix_plan(tmp,{'repetitions':5},tmp,17)
             plan=json.loads(path.read_text())
             self.assertEqual(len(plan['conditions']),120)
@@ -288,15 +264,6 @@ class ManualWorkflow(unittest.TestCase):
             self.assertFalse(plan['completed'])
             for row in plan['conditions']:
                 self.assertEqual(row['offered_mbps'],row['factor']*(10 if row['direction']=='ul' else 20))
-            measurement.assert_not_called()
-            radio.assert_not_called()
-            # Existing plans must not silently continue the previous factor design.
-            plan['conditions'][0]['factor']=1.2
-            path.write_text(json.dumps(plan))
-            with patch('builtins.input',return_value='2'):
-                with self.assertRaisesRegex(ValueError,'舊倍率'):
-                    module.run_trial(tmp,tmp,{},tmp,'A')
-            measurement.assert_not_called()
 
     def test_incomplete_radio_fails_before_calibration_or_measurement(self):
         from slice_benchmark.workflow import trial

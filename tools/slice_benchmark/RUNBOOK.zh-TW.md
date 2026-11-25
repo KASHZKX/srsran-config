@@ -171,7 +171,7 @@ RAN 的 doctor/setup/start/run 需要操作者加 `sudo` 才能進入 namespace�
 同一角色一輪的所有命令必須由相同使用者執行；root 建立的 run 用 sudo stop/collect/cleanup。
 Server start 啟動兩個 echo、綁 `.115` 的 iperf server，以及 monitor/pidstat。
 其餘 start 只啟動本地 monitor/pidstat，不隱藏啟動應用。
-資料預設在 `/var/tmp/slice-benchmark/RUN/ROLE`，每端先寫本地。
+資料預設在 `/home/ubuntu/slice-benchmark/RUN/ROLE`，每端先寫本地。
 
 低負載演練在 A、無背景流量，從 RAN 執行：
 
