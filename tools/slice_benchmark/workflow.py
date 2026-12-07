@@ -14,10 +14,12 @@ import tarfile
 import time
 
 from .common import LOAD_FACTORS, atomic_json, sha256
+from .background import URLLC_PORT
 from .lifecycle import Run, identity, setup, start_services
 from .observe import snapshot
 from .radio import fresh_id, require_host, require_ready_radio
 from .report import write_report
+from .storage import discard
 
 
 def control_directory(root):
@@ -42,18 +44,31 @@ def readable_report(directory, repo):
         directory = Path(directory)
         directory.chmod(0o755)
         _readable_export(directory, repo)
-        for name in ('summary.json', 'report.txt'):
-            file = directory / name
+        files = [directory / name for name in ('summary.json', 'report.txt')]
+        if (directory / 'rtt.csv').is_file():
+            files.append(directory / 'rtt.csv')
+        for file in files:
             file.chmod(0o644)
             _readable_export(file, repo)
+
+
+def new_run(root, name, role, debug=False):
+    runtime = Path(root) if debug else control_directory(root) / 'work'
+    run = Run(runtime, name, role)
+    run.state.update(debug=debug, temporary=not debug, result_root=str(Path(root).resolve()))
+    run.save()
+    return run
 
 
 def finish(run, cfg, repo):
     with run.lock():
         run.stop()
-        atomic_json(run.directory / 'after.json', snapshot(run.role, cfg))
+        if run.state.get('debug', True):
+            atomic_json(run.directory / 'after.json', snapshot(run.role, cfg))
         run.cleanup()
-        exports = run.directory.parents[1] / 'exports'
+        if not run.state.get('debug', True):
+            return run.directory
+        exports = Path(run.state.get('result_root', run.directory.parents[1])) / 'exports'
         if not exports.exists():
             exports.mkdir(mode=0o755)
             exports.chmod(0o755)
@@ -70,7 +85,7 @@ def _alive(run):
             for name, rec in run.state['processes'].items()}
 
 
-def serve(repo, root, cfg, observer=False):
+def serve(repo, root, cfg, observer=False, debug=False, urllc=False):
     role = socket.gethostname().split('.')[0]
     if observer:
         if role not in ('core', 'user'):
@@ -79,6 +94,9 @@ def serve(repo, root, cfg, observer=False):
         require_host('server')
     if os.geteuid() == 0:
         raise ValueError('Server/Core/User 觀測入口以 ubuntu 執行即可，不需 sudo')
+    if observer and not debug:
+        print('預設不記錄觀測資料；需要資源與時鐘診斷時使用 observe --debug。', flush=True)
+        return
     cfg = json.loads(json.dumps(cfg))
     if role == 'core':
         from .common import command
@@ -91,7 +109,12 @@ def serve(repo, root, cfg, observer=False):
         cfg['upf1_n6_interface'] = cfg['upf1_n6_interface'] or 'n6cam'
     if role == 'server':
         from .observe import capture
-        for kind, port in (('u', cfg['echo_port']), ('t', cfg['iperf_port'])):
+        ports = [('u', cfg['echo_port']), ('t', cfg['iperf_port'])]
+        if urllc:
+            if URLLC_PORT in (cfg['iperf_port'], cfg['echo_port']):
+                raise ValueError(f'URLLC iperf 埠 {URLLC_PORT} 與現有測試埠衝突')
+            ports.extend([('t', URLLC_PORT), ('u', URLLC_PORT)])
+        for kind, port in ports:
             result = capture(['ss', '-H', '-ln' + kind, f'sport = :{port}'])
             if result.get('returncode') != 0 or result.get('stdout', '').strip():
                 raise ValueError(f'測試埠 {port} 已占用或無法檢查；請回到既有 serve 終端，或停止舊輪自有程序')
@@ -101,24 +124,29 @@ def serve(repo, root, cfg, observer=False):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ValueError('此 VM 已有簡化入口在執行，請沿用原終端') from exc
-        run = Run(root, fresh_id('service-' + role), role)
+        run = new_run(root, fresh_id('service-' + role), role, debug)
         try:
             with run.lock():
                 setup(run, cfg, 1)
-                start_services(run, cfg, 1, json_iperf=role == 'server')
+                start_services(run, cfg, 1, json_iperf=role == 'server', urllc=urllc)
             print(f'{role} 已就緒。此終端保持開啟；整批實驗結束時按 Ctrl+C 自動收集與清理。', flush=True)
             if role == 'server':
-                print('RAN 流程：由你先啟動 Core，再執行 radio A 啟動 RAN → 2 準備 iperf → 3 明確開始容量校準。', flush=True)
-            print(f'連續觀測 session：{run.name}\n每輪 RAN 有獨立 run ID；echo 依 run token、資源紀錄依時間區間對應。', flush=True)
+                endpoint = f'；URLLC {cfg["mec"]}:{URLLC_PORT}' if urllc else ''
+                print(f'iperf：eMBB {cfg["camera_dn"]}:{cfg["iperf_port"]}{endpoint}', flush=True)
+            if debug:
+                print(f'連續觀測 session：{run.name}\n每輪 RAN 有獨立 run ID；echo 依 run token、資源紀錄依時間區間對應。', flush=True)
+            else:
+                print('精簡模式：提供 echo／iperf 服務，不保留 Server 原始資料。', flush=True)
             while True:
                 live = _alive(run)
                 if not live or not all(live.values()):
                     raise RuntimeError('服務提早停止：' + str(live))
                 time.sleep(.5)
         except KeyboardInterrupt:
-            print('\n結束服務，保留原始紀錄。', flush=True)
+            print('\n結束服務。', flush=True)
         finally:
             finish(run, cfg, repo)
+            discard(run)
 
 
 def receiver_capacity(data, direction, duration=60):
@@ -175,7 +203,7 @@ def prepare_iperf(repo, cfg, control):
     require_host('ran')
     if os.geteuid() != 0:
         raise ValueError('RAN 準備步驟請由操作者以 sudo 執行')
-    missing = [name for name in ('ip', 'iperf3', 'pidstat') if not shutil.which(name)]
+    missing = [name for name in ('ip', 'iperf3') if not shutil.which(name)]
     if missing:
         raise ValueError('缺少工具：' + ', '.join(missing))
     du = require_ready_radio(cfg)
@@ -202,13 +230,13 @@ def require_iperf_preparation(control, repo, cfg, du):
     return record
 
 
-def calibrate(repo, root, cfg, control):
+def calibrate(repo, root, cfg, control, debug=False):
     require_host('ran')
     if os.geteuid() != 0:
         raise ValueError('容量校準請由操作者以 sudo 執行')
     du = require_ready_radio(cfg, 'A')
     preparation = require_iperf_preparation(control, repo, cfg, du)
-    run = Run(root, fresh_id('cal-A'), 'ran')
+    run = new_run(root, fresh_id('cal-A'), 'ran', debug)
     records = []
     success = False
     try:
@@ -249,6 +277,7 @@ def calibrate(repo, root, cfg, control):
             atomic_json(Path(control) / 'calibration.json', result)
             success = True
             print(f'\n校準完成：UL C={result["capacity_ul_mbps"]:.3f} Mbps；DL C={result["capacity_dl_mbps"]:.3f} Mbps。', flush=True)
+            print(f'容量基準：{Path(control) / "calibration.json"}', flush=True)
             print('下一步：由你執行 trial 或 batch 做單輪。換政策時由你重啟 Core／RAN；四政策沿用此組容量。', flush=True)
             return result
     except BaseException as exc:
@@ -256,12 +285,18 @@ def calibrate(repo, root, cfg, control):
         raise
     finally:
         archive = finish(run, cfg, repo)
-        if success:
-            atomic_json(Path(control) / 'last-result.json', {'kind': 'calibration', 'archive': str(archive),
-                         'calibration': str(Path(control) / 'calibration.json')})
+        record = {'kind': 'calibration', 'status': 'complete' if success else 'failed',
+                  'run': run.name, 'debug': debug, 'calibration': str(Path(control) / 'calibration.json')}
+        if debug:
+            record['archive'] = str(archive)
+        if (run.directory / 'failure.json').exists():
+            record.update(json.loads((run.directory / 'failure.json').read_text()))
+        atomic_json(Path(control) / 'last-result.json', record)
+        discard(run)
 
 
-def trial(repo, root, cfg, control, policy, direction, factor, seconds=None, warmup=None, context=None, strict_report=False):
+def trial(repo, root, cfg, control, policy, direction, factor, seconds=None, warmup=None,
+          context=None, strict_report=False, debug=False, report_output=None, urllc_load=None):
     from argparse import Namespace
     from .cli import condition
     require_host('ran')
@@ -270,13 +305,14 @@ def trial(repo, root, cfg, control, policy, direction, factor, seconds=None, war
     du = require_ready_radio(cfg, policy)
     preparation = require_iperf_preparation(control, repo, cfg, du)
     if factor not in LOAD_FACTORS:
-        raise ValueError('負載選 0、0.25 或 0.5')
+        raise ValueError('負載選 ' + '、'.join(f'{value:g}' for value in LOAD_FACTORS))
     calibration = load_calibration(control, repo, cfg, du) if factor else None
     bitrate = factor * calibration[f'capacity_{direction}_mbps'] if factor else 0
     name = fresh_id(f'trial-{policy}-{direction}-{str(factor).replace(".","p")}')
-    run = Run(root, name, 'ran')
+    run = new_run(root, name, 'ran', debug)
     archive = None
     measurement_finished = False
+    failure = None
     try:
         with run.lock():
             setup(run, cfg, 1)
@@ -285,31 +321,65 @@ def trial(repo, root, cfg, control, policy, direction, factor, seconds=None, war
                         'calibration': calibration, 'preparation': preparation, 'radio_config': str(du['path'])})
             args = Namespace(stage=1, policy=policy, du_config=str(du['path']), direction=direction,
                 bitrate_mbps=bitrate, status_url=None, camera_profile='off', seconds=seconds, warmup=warmup,
+                urllc_load=urllc_load,
                 experiment_context={'configuration_signature': calibration_signature(repo, cfg, du),
                     **(context or {})})
             duration = seconds if seconds is not None else cfg['duration_s']
             warming = warmup if warmup is not None else cfg['warmup_s']
             print(f'\n開始 {name}\n政策 {policy} / {direction.upper()} / {factor:g}C = {bitrate:.3f} Mbps', flush=True)
+            if urllc_load:
+                print(f'URLLC {urllc_load["bitrate_bps"]/1000:g} kbps，正式量測第 '
+                      f'{urllc_load["start_s"]:g} 秒啟動，持續 {urllc_load["duration_s"]} 秒。', flush=True)
             print(f'暖機 {warming:g}s + 量測 {duration:g}s + 冷卻 {cfg["cooldown_s"]:g}s；結束後自動報告與清理。', flush=True)
             condition(args, cfg, run)
             measurement_finished = True
     except BaseException as exc:
-        atomic_json(run.directory / 'failure.json', {'error': str(exc), 'interrupted': isinstance(exc, KeyboardInterrupt)})
+        failure = {'error': str(exc), 'error_type': type(exc).__name__,
+                   'interrupted': isinstance(exc, KeyboardInterrupt)}
+        diagnostics = run.directory / 'failure-diagnostics.json'
+        if diagnostics.exists():
+            failure['diagnostics'] = json.loads(diagnostics.read_text())
+        atomic_json(run.directory / 'failure.json', failure)
         raise
     finally:
         archive = finish(run, cfg, repo)
-        report_dir = archive.parent / (run.name + '-report')
+        report_dir = Path(report_output) if report_output is not None else Path(root) / 'exports' / (run.name + '-report')
         try:
-            result = write_report([archive], report_dir)
+            result = write_report([archive], report_dir, announce=report_output is None)
+            result.update(debug=debug, status='complete' if measurement_finished else 'failed')
+            if failure:
+                result.update(failure)
+            atomic_json(report_dir / 'summary.json', result)
+            readable_report(report_dir, repo)
             if strict_report and measurement_finished:
                 probes = result['reports'][0]['probes']
                 if not {'embb', 'urllc'} <= set(probes) or any(p['status'] == 'incomplete' for p in probes.values()):
                     raise ValueError('本輪量測紀錄不完整')
-            readable_report(report_dir, repo)
-            atomic_json(Path(control) / 'last-result.json', {'kind': 'trial', 'archive': str(archive),
-                         'report': str(report_dir), 'run': run.name})
+                if result['reports'][0].get('valid_for_comparison') is False:
+                    details = '; '.join(result['reports'][0].get('invalid_reasons',[]))
+                    raise ValueError('本輪量測無效；摘要已保存，停止後續批次：' + details)
+            record = {'kind': 'trial', 'report': str(report_dir), 'run': run.name, 'debug': debug}
+            if debug:
+                record['archive'] = str(archive)
+            atomic_json(Path(control) / 'last-result.json', record)
         except (ValueError, OSError) as exc:
+            if not (report_dir / 'summary.json').exists():
+                report_dir.mkdir(parents=True, exist_ok=True)
+                atomic_json(report_dir / 'summary.json', {'run': run.name, 'status': 'failed',
+                            'debug': debug, **(failure or {'error': str(exc)})})
+                (report_dir / 'report.txt').write_text('實驗中斷，錯誤\n', encoding='utf-8')
+                readable_report(report_dir, repo)
+            else:
+                saved = json.loads((report_dir / 'summary.json').read_text())
+                saved.update(status='invalid' if measurement_finished else 'failed', error=str(exc))
+                atomic_json(report_dir / 'summary.json', saved)
+                readable_report(report_dir, repo)
             if strict_report and measurement_finished:
                 raise
-            print(f'原始資料已保留；本輪尚無完整報告：{exc}', flush=True)
-    return archive
+            if failure:
+                print(f'本輪失敗：{failure["error"]}；失敗摘要：{report_dir / "summary.json"}', flush=True)
+            else:
+                print(f'本輪尚無完整報告：{exc}', flush=True)
+        finally:
+            discard(run)
+    return report_dir

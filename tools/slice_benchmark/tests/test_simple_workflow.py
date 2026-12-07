@@ -48,6 +48,8 @@ class Capacity(unittest.TestCase):
                 self.directory=Path(root)/name/role
                 self.directory.mkdir(parents=True)
                 self.name=name
+                self.state={}
+            def save(self): pass
             def lock(self): return nullcontext(self)
             def spawn(self,name,argv,output):
                 output.write_text(json.dumps({'error':'receiver unreachable'}))
@@ -65,7 +67,7 @@ class Capacity(unittest.TestCase):
                  patch('slice_benchmark.workflow.finish',return_value=Path(tmp)/'raw.tar.gz') as finish, \
                  patch('builtins.print'):
                 with self.assertRaisesRegex(ValueError,'receiver unreachable'):
-                    calibrate(tmp,Path(tmp)/'runtime',{'camera_dn':'192.168.56.115','iperf_port':5201},control)
+                    calibrate(tmp,Path(tmp)/'runtime',{'camera_dn':'192.168.56.115','iperf_port':5201},control,debug=True)
                 finish.assert_called_once()
             self.assertEqual(previous.read_text(),'{"prior":"preserve"}')
             self.assertEqual(len(list((Path(tmp)/'runtime').glob('*/ran/failure.json'))),1)
@@ -145,11 +147,11 @@ class Management(unittest.TestCase):
         self.assertNotEqual(fresh_id('trial-A'),fresh_id('trial-A'))
         plan=build_matrix(5,17)
         self.assertEqual(plan,build_matrix(5,17))
-        self.assertEqual(len(plan),120)
-        self.assertEqual({r['factor'] for r in plan},{0,0.25,0.5})
+        self.assertEqual(len(plan),240)
+        self.assertEqual({r['factor'] for r in plan},{0,.05,.10,.15,.20,.25})
         for repeat in range(1,6):
             block=[r for r in plan if r['repeat']==repeat]
-            self.assertEqual(len({(r['policy'],r['direction'],r['factor']) for r in block}),24)
+            self.assertEqual(len({(r['policy'],r['direction'],r['factor']) for r in block}),48)
 
     def test_unmanaged_radio_is_never_signalled_or_replaced(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -217,7 +219,7 @@ class Management(unittest.TestCase):
                  patch('slice_benchmark.radio.check_pdu',return_value={'embb':'10.60.0.1','urllc':'10.60.128.1'}), \
                  patch('slice_benchmark.radio.active_du',return_value={'policy':'B'}), \
                  patch('slice_benchmark.radio.time.sleep'), patch('builtins.print'):
-                radio=Radio(repo,Path(tmp)/'runtime',control,{})
+                radio=Radio(repo,Path(tmp)/'runtime',control,{},debug=True)
                 radio.start('B')
                 self.assertEqual([r[0] for r in calls],['cp','up','du','gnu','ue','ue2'])
                 self.assertTrue(all('SUDO=' in r[1] for r in calls))
@@ -259,8 +261,8 @@ class ManualWorkflow(unittest.TestCase):
              patch('builtins.print'):
             path=module.matrix_plan(tmp,{'repetitions':5},tmp,17)
             plan=json.loads(path.read_text())
-            self.assertEqual(len(plan['conditions']),120)
-            self.assertEqual({r['factor'] for r in plan['conditions']},{0,0.25,0.5})
+            self.assertEqual(len(plan['conditions']),240)
+            self.assertEqual({r['factor'] for r in plan['conditions']},{0,.05,.10,.15,.20,.25})
             self.assertFalse(plan['completed'])
             for row in plan['conditions']:
                 self.assertEqual(row['offered_mbps'],row['factor']*(10 if row['direction']=='ul' else 20))

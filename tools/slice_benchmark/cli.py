@@ -12,7 +12,8 @@ import tarfile
 import time
 
 from .common import LOAD_FACTORS, POLICIES, ROLES, atomic_json, command, positive, run_id, sha256
-from .config import load
+from .config import DEFAULTS, load
+from .background import URLLC_FILE, receiver_delivery, urllc_command, urllc_options, urllc_timing
 
 
 def parser():
@@ -20,6 +21,7 @@ def parser():
     sub = p.add_subparsers(dest='command', required=True)
     p.add_argument('--config')
     p.add_argument('--root', default='/home/ubuntu/slice-benchmark')
+    p.add_argument('--debug', action='store_true', help='保留原始資料、Radio 日誌、PCAP 與 tar；預設只保留報告')
     sub.add_parser('config-init').add_argument('--output', required=True)
     d = sub.add_parser('doctor')
     d.add_argument('--role', choices=ROLES, required=True)
@@ -52,17 +54,19 @@ def parser():
         q.add_argument('--run', type=run_id, required=True)
         q.add_argument('--bind', default='0.0.0.0' if name == 'udp' else None)
         q.add_argument('--output', required=True)
-        q.add_argument('--seconds', type=positive, default=300)
-        q.add_argument('--warmup', type=float, default=30)
-        q.add_argument('--cooldown', type=float, default=0)
-        q.add_argument('--rate', type=positive, default=10)
+        q.add_argument('--seconds', type=positive, default=DEFAULTS['duration_s'])
+        q.add_argument('--warmup', type=float, default=DEFAULTS['warmup_s'])
+        q.add_argument('--cooldown', type=float, default=DEFAULTS['cooldown_s'])
+        q.add_argument('--rate', type=positive, default=DEFAULTS['probe_hz'])
         q.add_argument('--timeout', type=positive, default=5)
-        q.add_argument('--max-pending', type=int, default=64)
         if name == 'udp':
+            q.add_argument('--start-file', help=argparse.SUPPRESS)
+            q.add_argument('--keep-raw', action='store_true', help=argparse.SUPPRESS)
             q.add_argument('--host', required=True)
             q.add_argument('--port', type=int, default=22100)
             q.add_argument('--slice', choices=('embb', 'urllc'), required=True)
         else:
+            q.add_argument('--max-pending', type=int, default=DEFAULTS['max_pending'])
             q.add_argument('--url', required=True)
     q = sub.add_parser('echo')
     q.add_argument('--bind', required=True)
@@ -77,7 +81,9 @@ def parser():
     q.add_argument('--stage', choices=(1, 2), type=int, required=True)
     q.add_argument('--seed', type=int, required=True)
     q.add_argument('--output', required=True)
-    sub.add_parser('serve', help='Server：一次啟動服務，Ctrl+C 自動收集清理')
+    q = sub.add_parser('serve', help='Server：啟動探測回音與 iperf，Ctrl+C 自動清理')
+    q.add_argument('mode', nargs='?', choices=('no-urllc', 'urllc'), default='no-urllc',
+                   help='預設 no-urllc；urllc 同時提供兩個切片的 iperf')
     sub.add_parser('observe', help='Core/User：連續觀測，Ctrl+C 自動收集清理')
     q = sub.add_parser('radio', aliases=['radio-start'], help='背景啟動RAN六元件')
     q.add_argument('policy', nargs='?', choices=POLICIES, default='A')
@@ -91,7 +97,7 @@ def parser():
     q.add_argument('--warmup', type=float)
     sub.add_parser('prepare', aliases=['prepare-iperf'], help='RAN：只檢查本機與記錄 UE IP，不產生 iperf 流量')
     sub.add_parser('calibrate', help='RAN：政策 A 的 UL/DL 各三次60秒容量校準')
-    q = sub.add_parser('batch', help='同政策依序執行0/0.25/0.5C，可指定輪數')
+    q = sub.add_parser('batch', help='同政策由0.05至0.25C、step=0.05依序測試，可指定輪數')
     q.add_argument('policy_pos', nargs='?', choices=POLICIES)
     q.add_argument('direction_pos', nargs='?', choices=('ul','dl'))
     q.add_argument('rounds_pos', nargs='?', type=int)
@@ -100,9 +106,18 @@ def parser():
     q.add_argument('--rounds', type=int)
     q.add_argument('--seconds', type=positive)
     q.add_argument('--warmup', type=float)
-    q = sub.add_parser('report', help='讀取既有封存檔，輸出中文分析')
+    q = sub.add_parser('report', help='讀取 summary.json、報告目錄或既有封存檔，輸出中文分析')
     q.add_argument('--archive', nargs='+', required=True)
     q.add_argument('--output')
+    q.add_argument('--rtt-csv', action='store_true', help='從原始封存檔匯出正式量測區間的逐封包 RTT')
+    for name in ('serve', 'observe', 'radio', 'trial', 'calibrate', 'batch'):
+        sub.choices[name].add_argument('--debug', action='store_true', default=argparse.SUPPRESS,
+                                      help='保留此命令的原始診斷資料與 tar')
+    for name in ('trial', 'batch'):
+        q = sub.choices[name]
+        q.add_argument('--urllc', metavar='RATE', help='加入 URLLC UDP 背景流量，例如 100K 或 0.3M')
+        q.add_argument('--urllc-start', type=float, metavar='秒', help='從正式量測起算的開始秒數（預設 15）')
+        q.add_argument('--urllc-seconds', type=int, metavar='秒', help='持續秒數（預設 15）')
     return p
 
 
@@ -140,7 +155,10 @@ def condition(args, cfg, run):
             raise ValueError('running DU configuration differs; restart all six radio components for this policy')
     duration = args.seconds if args.seconds is not None else cfg['duration_s']
     warmup = args.warmup if args.warmup is not None else cfg['warmup_s']
+    urllc_load = getattr(args, 'urllc_load', None)
     positive(duration)
+    if args.stage == 1 and warmup != 0:
+        raise ValueError('UDP正式探測已取消暖機；warmup_s 必須為0')
     if not math.isfinite(warmup) or warmup < 0:
         raise ValueError('warmup must be finite and nonnegative')
     if not math.isfinite(args.bitrate_mbps) or args.bitrate_mbps < 0:
@@ -155,34 +173,71 @@ def condition(args, cfg, run):
                     path_validated=False, single_way_validated=False)
     if getattr(args, 'experiment_context', None) is not None:
         manifest['experiment_context'] = args.experiment_context
+    if urllc_load:
+        manifest['urllc_background'] = urllc_load
     target = run.directory / 'manifest.json'
     if target.exists():
         raise ValueError('this run already contains a condition; choose a fresh run id')
     atomic_json(target, manifest)
     started = []
     children = {}
+    urllc_due = None
+    background_files = {'background': 'iperf-client.json', 'background-urllc': URLLC_FILE}
+
+    def background_error(name):
+        try:
+            return json.loads((run.directory / background_files[name]).read_text()).get('error') or ''
+        except (OSError, ValueError):
+            return ''
+
     try:
         if args.stage == 1:
+            gate_path = run.directory / 'probe-start.json'
+            ue_addresses = {}
             for ns, name, dest, pool in (('ue1', 'embb', cfg['camera_dn'], cfg['embb_pool']),
                                         ('ue2', 'urllc', cfg['mec'], cfg['urllc_pool'])):
                 source = pdu(ns, pool)
+                ue_addresses[name] = source
                 children['probe-' + name] = run.spawn('probe-' + name, ['ip', 'netns', 'exec', ns,
                           *tool_command('udp', '--run', run.name, '--slice', name,
                             '--host', dest, '--bind', source, '--port', cfg['echo_port'],
                             '--seconds', duration, '--warmup', warmup, '--cooldown', cfg['cooldown_s'],
                             '--rate', cfg['probe_hz'],
-                            '--timeout', cfg['request_timeout_s'], '--max-pending', cfg['max_pending'],
+                            '--timeout', cfg['request_timeout_s'], '--start-file', gate_path,
+                            *(['--keep-raw'] if run.state.get('debug',False) else []),
                             '--output', run.directory / f'probe-{name}.jsonl')],
                           run.directory / f'probe-{name}.console')
                 started.append('probe-' + name)
+            ready_deadline = time.monotonic() + 30
+            while not all((run.directory / f'probe-{name}.ready.json').exists() for name in ('embb','urllc')):
+                if any(child.poll() is not None for child in children.values()) or time.monotonic() > ready_deadline:
+                    raise RuntimeError('兩個 UE 的獨立 TX/RX 尚未就緒')
+                time.sleep(.01)
+            anchors = dict(wall_ns=time.time_ns(), mono_ns=time.monotonic_ns())
             if args.bitrate_mbps:
                 argv = ['ip', 'netns', 'exec', 'ue1', 'iperf3', '-c', cfg['camera_dn'],
                         '-p', cfg['iperf_port'], '-u', '-b', f'{args.bitrate_mbps}M',
-                        '-t', str(math.ceil(warmup + duration)), '-J', '--get-server-output']
+                        '-t', str(math.ceil(warmup + duration + 4)), '-J', '--get-server-output']
                 if args.direction == 'dl':
                     argv.append('-R')
                 children['background'] = run.spawn('background', argv, run.directory / 'iperf-client.json')
                 started.append('background')
+            common_start = time.monotonic_ns() + 2_000_000_000
+            measure_end = common_start + round((warmup + duration) * 1e9)
+            gate = dict(run=run.name, start_mono_ns=common_start)
+            if urllc_load:
+                urllc_due = common_start + round(urllc_load['start_s'] * 1e9)
+            elif not args.bitrate_mbps:
+                gate['cooldown_mono_ns'] = measure_end
+            atomic_json(gate_path, gate)
+            manifest.update(probe_design='decoupled-v3', start_mono_ns=common_start,
+                            cooldown_mono_ns=gate.get('cooldown_mono_ns'),
+                            expected_measure_packets=math.ceil((warmup+duration)*cfg['probe_hz'])-math.ceil(warmup*cfg['probe_hz']))
+            from .probe import SIZE
+            manifest['probe_profile'] = dict(design='decoupled-v3', cooldown_mode='receive-only', capture_mode='fixed-memory-v1', payload_bytes=SIZE,
+                rate_hz=cfg['probe_hz'], duration_s=duration, warmup_s=warmup,
+                cooldown_s=cfg['cooldown_s'], timeout_s=cfg['request_timeout_s'])
+            atomic_json(target, manifest)
         else:
             if not args.status_url:
                 raise ValueError('stage 2 requires the actual UE2 --status-url')
@@ -201,13 +256,25 @@ def condition(args, cfg, run):
                 rows = list(read_rows(run.directory / filename))
                 if not rows or rows[-1].get('event') != 'finished':
                     raise RuntimeError(f'{name} did not write a completed measurement')
-            elif name == 'background':
-                result = json.loads((run.directory / 'iperf-client.json').read_text())
+            elif name in background_files:
+                result = json.loads((run.directory / background_files[name]).read_text())
                 if result.get('error'):
-                    raise RuntimeError('iperf3 failed: ' + result['error'])
+                    raise RuntimeError(f'{name}: {result["error"]}')
+                if name == 'background':
+                    from .udp_session import background_coverage
+                    manifest['background_coverage'] = background_coverage(
+                        result, anchors, common_start + round(warmup * 1e9), measure_end)
+                else:
+                    delivery = receiver_delivery(result)
+                    if not delivery or delivery['lost_percent'] is None:
+                        raise RuntimeError('缺少 URLLC iperf 接收端統計')
+                    manifest['urllc_timing'] = urllc_timing(
+                        result, anchors, urllc_requested, urllc_launched, common_start, measure_end,
+                        urllc_load['duration_s'])
+                atomic_json(target, manifest)
 
         checked = set()
-        until = time.monotonic() + warmup + duration + cfg['cooldown_s'] + cfg['request_timeout_s'] + 1
+        until = time.monotonic() + warmup + duration + cfg['cooldown_s'] + cfg['request_timeout_s'] + (25 if args.stage == 1 else 1)
         while time.monotonic() < until:
             for name, child in children.items():
                 if name in checked:
@@ -215,23 +282,73 @@ def condition(args, cfg, run):
                 code = child.poll()
                 if code is not None:
                     if code != 0:
-                        raise RuntimeError(f'{name} exited ({code}); measurement stopped')
+                        detail = background_error(name) if name in background_files else ''
+                        raise RuntimeError(f'{name} exited ({code}); measurement stopped' + (': ' + str(detail) if detail else ''))
                     validate(name)
                     checked.add(name)
+            if urllc_due is not None and time.monotonic_ns() >= urllc_due:
+                urllc_requested = urllc_due
+                name = 'background-urllc'
+                argv = urllc_command(cfg, args.direction, urllc_load, ue_addresses['urllc'])
+                started.append(name)
+                urllc_launched = time.monotonic_ns()
+                try:
+                    children[name] = run.spawn(name, argv, run.directory / URLLC_FILE)
+                except RuntimeError as exc:
+                    detail = background_error(name)
+                    raise RuntimeError(f'URLLC iperf 啟動失敗；確認 Server 已執行 serve urllc：{detail or exc}') from exc
+                urllc_due = None
+            if (args.stage == 1 and 'cooldown_mono_ns' not in gate and urllc_due is None
+                    and not (background_files.keys() & (children.keys() - checked))):
+                # Begin the receive-only cooldown after both background clients exit.
+                gate['cooldown_mono_ns'] = max(measure_end, time.monotonic_ns() + 100_000_000)
+                atomic_json(gate_path, gate)
+                manifest['cooldown_mono_ns'] = gate['cooldown_mono_ns']
+                atomic_json(target, manifest)
             for name, record in run.state['processes'].items():
                 if name not in started and not (record['start'] and identity(record['pid']) == record['start']):
                     raise RuntimeError(f'{name} stopped unexpectedly')
-            if len(checked) == len(started):
+            if urllc_due is None and len(checked) == len(started):
                 break
-            time.sleep(.2)
-        if len(checked) != len(started):
-            raise RuntimeError('measurement processes exceeded their absolute deadline')
+            pause = .2 if urllc_due is None else min(.2, max(0, (urllc_due - time.monotonic_ns()) / 1e9))
+            time.sleep(pause)
+        pending = set(started) - checked
+        if urllc_due is not None:
+            pending.add('background-urllc')
+        if pending:
+            raise RuntimeError('measurement processes exceeded their absolute deadline; pending=' + ','.join(sorted(pending)))
+    except BaseException as exc:
+        # Small failure metadata survives even when default raw-data cleanup runs.
+        def process_info(pid):
+            if pid is None:
+                return {}
+            info = {'pid':pid}
+            try:
+                info['state'] = Path(f'/proc/{pid}/status').read_text().split('State:',1)[1].splitlines()[0].strip()
+                info['wait_channel'] = Path(f'/proc/{pid}/wchan').read_text().strip()
+            except (OSError,IndexError):
+                info['state'] = 'exited'
+            return info
+        diagnostics = {'error':str(exc), 'mono_ns':time.monotonic_ns(),
+                       'children':{name:dict(process_info(getattr(child,'pid',None)),returncode=child.poll())
+                                   for name,child in children.items()}}
+        gate = run.directory / 'probe-start.json'
+        if gate.exists():
+            diagnostics['phase_gate'] = json.loads(gate.read_text())
+        for name in ('embb','urllc'):
+            ready = run.directory / f'probe-{name}.ready.json'
+            if ready.exists():
+                data = json.loads(ready.read_text())
+                diagnostics[name] = {key:process_info(data[key]) for key in ('sender_pid','receiver_pid')}
+        atomic_json(run.directory / 'failure-diagnostics.json', diagnostics)
+        raise
     finally:
         run.stop(started)
 
 
 def main():
-    args = parser().parse_args()
+    command_parser = parser()
+    args = command_parser.parse_args()
     if args.command == 'batch':
         args.policy = args.policy or args.policy_pos or 'A'
         args.direction = args.direction or args.direction_pos or 'ul'
@@ -239,22 +356,30 @@ def main():
     try:
         if args.command == 'report':
             from .report import write_report
-            write_report(args.archive, args.output or (str(args.archive[0]) + '-report'))
+            write_report(args.archive, args.output or (str(args.archive[0]) + '-report'), rtt_csv=args.rtt_csv)
             return
         config_path = args.config
         if config_path is None and args.command in ('serve', 'observe', 'radio', 'radio-start', 'radio-stop', 'radio-status', 'trial', 'prepare', 'prepare-iperf', 'calibrate', 'batch'):
             config_path = Path(__file__).parent / 'configs/experiment.json'
         cfg = load(config_path)
+        urllc_load = None
+        if args.command in ('trial', 'batch'):
+            try:
+                urllc_load = urllc_options(args.urllc, args.urllc_start, args.urllc_seconds,
+                                           args.seconds if args.seconds is not None else cfg['duration_s'])
+            except ValueError as exc:
+                command_parser.error(str(exc))
         if args.command in ('serve', 'observe', 'radio', 'radio-start', 'radio-stop', 'radio-status', 'trial', 'prepare', 'prepare-iperf', 'calibrate', 'batch'):
             from .workflow import serve, calibrate, control_directory, prepare_iperf
             repo = Path(__file__).resolve().parents[2]
             if args.command in ('serve', 'observe'):
-                serve(repo, args.root, cfg, observer=args.command == 'observe')
+                serve(repo, args.root, cfg, observer=args.command == 'observe', debug=args.debug,
+                      urllc=getattr(args, 'mode', None) == 'urllc')
             elif args.command in ('radio', 'radio-start', 'radio-stop', 'radio-status'):
                 from .radio_control import radio_start, radio_stop, radio_status
                 control = control_directory(args.root)
                 if args.command in ('radio', 'radio-start'):
-                    radio_start(repo, args.root, cfg, control, args.policy)
+                    radio_start(repo, args.root, cfg, control, args.policy, debug=args.debug)
                 elif args.command == 'radio-stop':
                     radio_stop(repo, args.root, cfg, control)
                 else:
@@ -262,16 +387,18 @@ def main():
             elif args.command == 'trial':
                 from .workflow import trial
                 trial(repo, args.root, cfg, control_directory(args.root), args.policy,
-                      args.direction, args.factor, args.seconds, args.warmup, strict_report=True)
+                      args.direction, args.factor, args.seconds, args.warmup, strict_report=True, debug=args.debug,
+                      urllc_load=urllc_load)
             elif args.command == 'batch':
                 from .batch import run_batch
                 if not run_batch(repo, args.root, cfg, control_directory(args.root), args.policy,
-                                 args.direction, args.rounds, args.seconds, args.warmup):
+                                 args.direction, args.rounds, args.seconds, args.warmup, debug=args.debug,
+                                 urllc_load=urllc_load):
                     raise SystemExit(1)
             elif args.command in ('prepare', 'prepare-iperf'):
                 prepare_iperf(repo, cfg, control_directory(args.root))
             else:
-                calibrate(repo, args.root, cfg, control_directory(args.root))
+                calibrate(repo, args.root, cfg, control_directory(args.root), debug=args.debug)
             return
         if args.command == 'config-init':
             if Path(args.output).exists():
@@ -291,7 +418,9 @@ def main():
         elif args.command in ('udp', 'http', 'echo', 'monitor'):
             from . import probe, observe
             if args.command in ('udp', 'http'):
-                if args.max_pending <= 0:
+                if args.command == 'udp':
+                    args.keep_raw = args.keep_raw or args.debug
+                if args.command == 'http' and args.max_pending <= 0:
                     raise ValueError('max-pending must be positive')
                 coro = getattr(probe, args.command)(args)
             elif args.command == 'echo':

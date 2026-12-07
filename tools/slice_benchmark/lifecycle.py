@@ -53,7 +53,7 @@ class Run:
             raise ValueError(f'{name} already running (pid {old["pid"]})')
         output = Path(output)
         output.parent.mkdir(parents=True, exist_ok=True)
-        with output.open('xb') as stream:
+        with output.open('wb' if str(output) == os.devnull else 'xb') as stream:
             process = subprocess.Popen(list(map(str, argv)), stdout=stream, stderr=subprocess.STDOUT,
                                        start_new_session=True, env=env, stdin=stdin,
                                        user=user, group=group, extra_groups=extra_groups)
@@ -107,7 +107,8 @@ def setup(run, cfg, stage):
     if run.state['prepared'] or run.state['processes']:
         raise ValueError('run already prepared; use a new run id or cleanup first')
     run.state.update(configuration=cfg, stage=stage, network_mutation=False)
-    atomic_json(run.directory / 'before.json', snapshot(run.role, cfg))
+    if run.state.get('debug', True):
+        atomic_json(run.directory / 'before.json', snapshot(run.role, cfg))
     if run.role == 'ran':
         run.state['pdu'] = {'embb': pdu('ue1', cfg['embb_pool']),
                             'urllc': pdu('ue2', cfg['urllc_pool'])}
@@ -135,20 +136,29 @@ def tool_command(*args):
     return [sys.executable, str(Path(__file__).resolve().parents[1] / 'slice-benchmark'), *map(str, args)]
 
 
-def start_services(run, cfg, stage, json_iperf=False):
+def start_services(run, cfg, stage, json_iperf=False, urllc=False):
     if not run.state['prepared'] or run.state['stage'] != stage:
         raise ValueError('setup this role and stage first')
     output = run.directory
+    debug = run.state.get('debug', True)
     try:
         if run.role == 'server' and stage == 1:
             for name, address in (('embb', cfg['camera_dn']), ('urllc', cfg['mec'])):
                 run.spawn('echo-' + name, tool_command('echo', '--bind', address,
-                          '--port', cfg['echo_port'], '--output', output / f'echo-{name}.jsonl'),
-                          output / f'echo-{name}.console')
-            iperf_argv = ['iperf3', '-s', '-B', cfg['camera_dn'], '-p', str(cfg['iperf_port']), '-i', '1', '--forceflush']
-            if json_iperf:
-                iperf_argv.append('-J')
-            run.spawn('iperf-server', iperf_argv, output / 'iperf-server.console')
+                          '--port', cfg['echo_port'], '--output', output / f'echo-{name}.jsonl' if debug else os.devnull),
+                          output / f'echo-{name}.console' if debug else os.devnull)
+            servers = [('iperf-server', cfg['camera_dn'], cfg['iperf_port'])]
+            if urllc:
+                from .background import URLLC_PORT
+                servers.append(('iperf-server-urllc', cfg['mec'], URLLC_PORT))
+            for name, address, port in servers:
+                argv = ['iperf3', '-s', '-B', address, '-p', str(port), '-i', '1', '--forceflush']
+                if json_iperf:
+                    argv.append('-J')
+                run.spawn(name, argv, output / f'{name}.console' if debug else os.devnull)
+        if not debug:
+            run.save()
+            return
         atomic_json(output / 'configuration.json', cfg)
         monitor_argv = [sys.executable, str(Path(__file__).resolve().parents[1] / 'slice-benchmark'),
                         '--config', str(output / 'configuration.json'), 'monitor', '--role', run.role,

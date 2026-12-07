@@ -12,7 +12,7 @@ class Parameters(unittest.TestCase):
         commands=parser()._subparsers._group_actions[0].choices
         self.assertNotIn('console',commands)
         self.assertEqual(parser().parse_args(['radio']).policy,'A')
-        self.assertEqual(parser().parse_args(['trial','B','dl','0.25']).factor,.25)
+        self.assertEqual(parser().parse_args(['trial','B','dl','0.15']).factor,.15)
         for name in ('radio-stop','radio-status','prepare','calibrate'):parser().parse_args([name])
 
     def test_batch_defaults_and_positionals(self):
@@ -23,7 +23,7 @@ class Parameters(unittest.TestCase):
 
     def test_owned_background_supervisor_start_status_and_stop(self):
         class FakeRadio:
-            def __init__(self,repo,root,control,cfg):self.root=Path(root);self.children={};self.run=None
+            def __init__(self,repo,root,control,cfg,debug=False):self.root=Path(root);self.children={};self.run=None
             def acquire(self):pass
             def restart(self,policy):self.run=SimpleNamespace(name='fake-run',state={'pdu':{'embb':'10.60.0.1','urllc':'10.60.128.1'}})
             def close(self):(self.root/'closed').write_text('yes')

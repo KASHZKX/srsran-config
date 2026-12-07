@@ -1,17 +1,21 @@
 """Human-readable results from local records; never changes original measurements."""
 from collections import Counter
+import csv
 import io
 import json
 import math
 import random
 from pathlib import Path, PurePosixPath
+import shutil
 import tarfile
+from tempfile import TemporaryFile
 import zipfile
 
 from .common import atomic_json
+from .background import URLLC_FILE, receiver_delivery
 
 NEEDED = ('manifest.json', 'probe-embb.jsonl', 'probe-urllc.jsonl', 'http-status.jsonl',
-          'monitor.jsonl', 'state.json', 'iperf-client.json')
+          'monitor.jsonl', 'state.json', 'iperf-client.json', URLLC_FILE)
 
 
 def percentile(values, q):
@@ -21,6 +25,30 @@ def percentile(values, q):
     rank = (len(values) - 1) * q
     low, high = math.floor(rank), math.ceil(rank)
     return values[low] + (values[high] - values[low]) * (rank - low)
+
+
+def exceedance_metrics(thresholds, values, outcomes, sent):
+    result = []
+    for threshold in thresholds:
+        reply = sum(x > threshold for x in values)
+        timeout = sum(r['outcome'] == 'timeout' and r.get('deadline_ms', 0) > threshold for r in outcomes)
+        error = sum(r['outcome'] == 'error' and r.get('elapsed_ms', 0) > threshold for r in outcomes)
+        known = reply + timeout + error
+        result.append({'threshold_ms': threshold, 'known_exceeded': known, 'per_sent': known / sent if sent else None,
+                       'reply_exceeded': reply, 'timeout_exceeded': timeout, 'error_exceeded': error})
+    return result
+
+
+def overlap_probe(rows, timing, thresholds):
+    lo, hi = timing['overlap_start_mono_ns'], timing['overlap_end_mono_ns']
+    sent = {r['seq'] for r in rows if r['event'] == 'sent' and r.get('phase') == 'measure'
+            and lo <= r['send_mono_ns'] < hi}
+    outcomes = [r for r in rows if r['event'] == 'sample' and r['seq'] in sent]
+    values = [r['rtt_ms'] for r in outcomes if r['outcome'] == 'reply'
+              and math.isfinite(r['rtt_ms']) and r['rtt_ms'] >= 0]
+    return {'sent': len(sent), 'reply': len(values), 'timeout': sum(r['outcome'] == 'timeout' for r in outcomes),
+            'successful_rtt_ms': {k: percentile(values, q) for k, q in (('p50', .5), ('p95', .95), ('p99', .99))},
+            'thresholds': exceedance_metrics(thresholds, values, outcomes, len(sent))}
 
 
 def _load_files(paths):
@@ -75,38 +103,49 @@ def analyze_probe(rows, thresholds):
     if len({r['seq'] for r in samples}) != len(samples):
         issues.append('完成結果序號重複')
     replies = [r for r in samples if r.get('outcome') == 'reply']
-    if any(r['seq'] not in {s['seq'] for s in sent} for r in replies):
+    sent_ids = {s['seq'] for s in sent}
+    if any(r['seq'] not in sent_ids for r in replies):
         issues.append('有回覆但沒有對應發送紀錄')
     if {r['seq'] for r in sent} != {r['seq'] for r in samples if not r.get('outcome', '').startswith('unsent_')}:
         issues.append('部分已送請求沒有唯一終態')
     phases = {}
+    if starts and starts[0].get('capture_complete') is False:
+        issues.append('收發擷取未完整結束')
+    if starts and starts[0].get('capture_overflow',0):
+        issues.append('固定記憶體紀錄容量不足；此輪無效')
     for phase in ('warmup', 'measure', 'cooldown'):
         sends = [r for r in sent if r.get('phase') == phase]
         outcomes = [r for r in samples if r.get('phase') == phase]
         counts = Counter(r['outcome'] for r in outcomes)
         successful = [r for r in outcomes if r['outcome'] == 'reply']
         values = [r['rtt_ms'] for r in successful]
+        def distribution(key):
+            vals = [r[key] for r in successful if r.get(key) is not None and math.isfinite(r[key])]
+            return dict(n=len(vals), p50=percentile(vals,.5), p95=percentile(vals,.95),
+                        p99=percentile(vals,.99), max=max(vals) if vals else None)
         if any(not math.isfinite(x) or x < 0 for x in values):
             issues.append('不合法的 RTT 值')
             values = [x for x in values if math.isfinite(x) and x >= 0]
         unsent = sum(n for kind, n in counts.items() if kind.startswith('unsent_'))
         scheduled = len(sends) + unsent
-        exceedance = []
-        for threshold in thresholds:
-            reply_exceeded = sum(x > threshold for x in values)
-            timeout_exceeded = sum(r['outcome'] == 'timeout' and r.get('deadline_ms', 0) > threshold for r in outcomes)
-            error_exceeded = sum(r['outcome'] == 'error' and r.get('elapsed_ms', 0) > threshold for r in outcomes)
-            known = reply_exceeded + timeout_exceeded + error_exceeded
-            exceedance.append({'threshold_ms': threshold, 'known_exceeded': known,
-                'per_sent': known / len(sends) if sends else None,
-                'reply_exceeded': reply_exceeded, 'timeout_exceeded': timeout_exceeded,
-                'error_exceeded': error_exceeded})
+        exceedance = exceedance_metrics(thresholds, values, outcomes, len(sends))
         phases[phase] = {'scheduled': scheduled, 'sent': len(sends), 'reply': len(successful),
             'timeout': counts['timeout'], 'error': counts['error'], 'unsent': unsent,
             'outcomes': dict(counts), 'successful_rtt_ms': {
                 'n': len(values), 'p50': percentile(values, .5), 'p95': percentile(values, .95),
                 'p99': percentile(values, .99), 'max': max(values) if values else None},
             'schedule_lag_p95_ms': percentile([r['schedule_lag_ms'] for r in sends], .95),
+            'schedule_lag_max_ms': max((r['schedule_lag_ms'] for r in sends),default=None),
+            'reflector_processing_ms': distribution('remote_processing_ms'),
+            'adjusted_rtt_ms': distribution('adjusted_rtt_ms'),
+            'recv_call_ns': distribution('recv_call_ns'),
+            'rx_record_write_ns': distribution('rx_record_write_ns'),
+            'send_call_ns': {'n':sum('send_call_ns' in r for r in sends),
+                'p95':percentile([r['send_call_ns'] for r in sends if 'send_call_ns' in r],.95),
+                'max':max((r['send_call_ns'] for r in sends if 'send_call_ns' in r),default=None)},
+            'tx_record_write_ns': {'n':sum('record_write_ns' in r for r in sends),
+                'p95':percentile([r['record_write_ns'] for r in sends if 'record_write_ns' in r],.95),
+                'max':max((r['record_write_ns'] for r in sends if 'record_write_ns' in r),default=None)},
             'unfinished_per_scheduled': (scheduled - len(successful)) / scheduled if scheduled else None,
             'thresholds': exceedance}
     total = {key: sum(p[key] for p in phases.values()) for key in ('scheduled', 'sent', 'reply', 'timeout', 'error', 'unsent')}
@@ -114,17 +153,51 @@ def analyze_probe(rows, thresholds):
         issues.append('完成紀錄的排程總數與樣本不符')
     total['late'] = sum(r.get('event') == 'late' for r in rows)
     total['duplicate_or_unknown'] = sum(r.get('event') == 'duplicate_or_unknown' for r in rows)
+    total['duplicate'] = sum(r.get('event') == 'duplicate_or_unknown' and r.get('duplicate',False) for r in rows)
+    total['unknown'] = total['duplicate_or_unknown']-total['duplicate']
+    total['reordered'] = sum(r.get('event') == 'reordered' for r in rows)
+    total['invalid_reply'] = sum(r.get('event') == 'invalid_reply' for r in rows)
+    expected = starts[0].get('expected_measure') if starts else None
+    valid = not issues and phases['measure']['unsent']==0 and (expected is None or phases['measure']['sent']==expected)
     status = 'incomplete' if issues else ('complete' if total['scheduled'] == total['reply'] else 'complete_with_failures')
     return {'status': status, 'issues': issues, 'total': total, 'phases': phases,
+            'quality': {'valid': valid, 'expected_measure_packets': expected,
+                        'reason': None if valid else 'incomplete records or missing scheduled measurement sends'},
+            'transport': {**{key: starts[0].get(key) for key in ('decoupled','start_mono_ns','worker_pid','receiver_pid','local_address','destination',
+                            'rate_hz','duration_s','warmup_s','cooldown_s','payload_bytes','timeout_s','capture_mode','capture_overflow','capture_complete','cooldown_mode')},
+                          'cooldown_mono_ns': finishes[0].get('cooldown_mono_ns') if finishes else None} if starts else {},
             'metric': starts[0].get('metric', 'udp_rtt') if starts else 'unknown'}
 
 
-def analyze(paths):
+def analyze(paths, on_probe=None):
+    # Compact experiment results remain usable after their raw records are removed.
+    saved, raw = [], []
+    for source in paths:
+        path = Path(source)
+        summary = path / 'summary.json' if path.is_dir() else path
+        if summary.is_file() and summary.name.endswith('.json'):
+            result = json.loads(summary.read_text())
+            if not isinstance(result, dict) or not isinstance(result.get('reports'), list):
+                raise ValueError(f'{summary}: not a measurement summary')
+            saved.extend(result['reports'])
+        else:
+            raw.append(source)
+    if saved or len(raw) != len(paths):
+        reports = saved + (analyze(raw, on_probe=on_probe)['reports'] if raw else [])
+        unique = {}
+        for report in reports:
+            name = report['run']
+            if name in unique and unique[name] != report:
+                raise ValueError(f'conflicting summaries for {name}')
+            unique[name] = report
+        if not unique:
+            raise ValueError('summaries contain no completed measurement statistics')
+        return _result(list(unique.values()))
     if len(paths) > 8:
         # Matrix reports stream per archive instead of retaining all JSONL in RAM.
         reports = []
         for path in paths:
-            reports.extend(analyze([path])['reports'])
+            reports.extend(analyze([path], on_probe=on_probe)['reports'])
         return _result(reports)
     files = _load_files(paths)
     reports = []
@@ -134,11 +207,17 @@ def analyze(paths):
         manifest = json.loads(raw)
         thresholds = manifest.get('configuration', {}).get('thresholds_ms', [10, 20, 50, 100, 200, 500, 1000])
         probes = {}
+        timing = manifest.get('urllc_timing')
+        overlap = {}
         for key, filename in (('embb', 'probe-embb.jsonl'), ('urllc', 'probe-urllc.jsonl'), ('http', 'http-status.jsonl')):
             data = files.get((run, role, filename))
             if data is not None:
                 rows = [json.loads(line) for line in data.splitlines() if line.strip()]
                 probes[key] = analyze_probe(rows, thresholds)
+                if on_probe and key in ('embb', 'urllc'):
+                    on_probe(manifest, key, rows)
+                if timing and key in ('embb', 'urllc'):
+                    overlap[key] = overlap_probe(rows, timing, thresholds)
         if not probes:
             continue
         clocks = {}
@@ -151,24 +230,50 @@ def analyze(paths):
             clocks[clock_role] = {'samples': len(parsed), 'synchronized_samples': sum(c['valid'] for c in parsed),
                 'max_error_bound_ms': max((c['error_bound_ms'] for c in parsed if c['valid']), default=None),
                 'clock_steps': sum(bool(r.get('clock_step_suspected')) for r in records)}
-        load_delivery = None
         load_raw = files.get((run, role, 'iperf-client.json'))
-        if load_raw:
-            load_json = json.loads(load_raw)
-            end = load_json.get('end', {})
-            received = end.get('sum_received')
-            if received is None and end.get('sum', {}).get('sender') is False:
-                received = end['sum']
-            if received is not None:
-                load_delivery = {'received_mbps': received.get('bits_per_second', 0) / 1e6,
-                    'lost_percent': received.get('lost_percent'), 'jitter_ms': received.get('jitter_ms'),
-                    'tcp_retransmits': end.get('sum_sent', {}).get('retransmits'),
-                    'note': 'iperf 全負載區間的接收端統計，與探測正式區間分開呈現'}
+        load_delivery = receiver_delivery(json.loads(load_raw)) if load_raw else None
+        reasons = [f'{name}: sent={p["phases"]["measure"]["sent"]}, expected={p["quality"]["expected_measure_packets"]}; {p["quality"]["reason"]}'
+                   for name,p in probes.items() if not p['quality']['valid']]
+        urllc_delivery = None
+        if manifest.get('urllc_background'):
+            try:
+                load_json = json.loads(files.get((run, role, URLLC_FILE)) or b'{}')
+                if not load_json.get('error'):
+                    urllc_delivery = receiver_delivery(load_json)
+            except json.JSONDecodeError:
+                pass
+            if not urllc_delivery or urllc_delivery['lost_percent'] is None:
+                reasons.append('missing URLLC iperf receiver statistics')
+            if not {'embb', 'urllc'} <= overlap.keys() or not all(p['sent'] for p in overlap.values()):
+                reasons.append('missing probes within the URLLC background overlap')
+        if manifest.get('background_coverage',{}).get('valid',True) is False:
+            reasons.append('background does not demonstrably cover the complete measured window')
+        if manifest.get('probe_design') in ('decoupled-v1','decoupled-v2','decoupled-v3'):
+            if not {'embb','urllc'} <= set(probes):
+                reasons.append('missing UE probe stream')
+            if not all(p['transport']['start_mono_ns']==manifest['start_mono_ns']
+                       and p['transport']['worker_pid']!=p['transport']['receiver_pid']
+                       and p['transport']['cooldown_mono_ns']==manifest['cooldown_mono_ns']
+                       for p in probes.values()):
+                reasons.append('probe workers do not have independent PIDs and common phase boundaries')
+            if manifest.get('probe_design')=='decoupled-v3' and any(
+                    p['phases']['warmup']['scheduled'] or p['phases']['cooldown']['scheduled'] for p in probes.values()):
+                reasons.append('warmup/cooldown must not schedule new UDP probes')
+            pids = [p['transport'][key] for p in probes.values() for key in ('worker_pid','receiver_pid')]
+            if len(set(pids)) != 4 or None in pids:
+                reasons.append('the two UE streams do not have four independent TX/RX workers')
+            if not all(p['quality']['expected_measure_packets']==manifest['expected_measure_packets']
+                       and all(p['transport'].get(key)==value for key,value in manifest['probe_profile'].items() if key!='design')
+                       for p in probes.values()):
+                reasons.append('actual probe profile differs from the requested experiment')
         reports.append({'run': run, 'manifest': manifest, 'probes': probes, 'clock': clocks,
+            'valid_for_comparison': not reasons, 'invalid_reasons': reasons,
             'load_delivery': load_delivery,
             'one_way_validated': False,
             'interpretation': '單向延遲未認證。此報告的 RTT／HTTP 回應時間使用發送端單調時鐘。',
             'sample_note': '分位數只包含有效回覆；逾時、錯誤與漏送另列。單輪結果不代表政策效果，樣本少時 p99 不穩定。'})
+        if manifest.get('urllc_background'):
+            reports[-1].update(urllc_load_delivery=urllc_delivery, urllc_overlap=overlap)
     if not reports:
         raise ValueError('找不到 manifest 與探測紀錄；請輸入 RAN 封存檔、角色目錄或完整結果 ZIP')
     return _result(reports)
@@ -183,6 +288,8 @@ def _result(reports):
 def compare_policies(reports):
     grouped = {}
     for report in reports:
+        if report.get('valid_for_comparison') is False:
+            continue
         m = report['manifest']
         if m.get('stage') != 1 or m.get('policy') not in ('A', 'B', 'C', 'D'):
             continue
@@ -192,7 +299,12 @@ def compare_policies(reports):
             context = m.get('experiment_context', {})
             # Never pair repeat=1 from different matrices, or compare changed setups.
             key = (m.get('direction'), format(m.get('offered_mbps', 0), '.12g'), slice_name,
-                   context.get('configuration_signature', 'legacy-unverified'), context.get('matrix', 'manual'))
+                   context.get('configuration_signature', 'legacy-unverified'), context.get('matrix', 'manual'),
+                   json.dumps(m.get('probe_profile', {'design':'legacy',
+                       'rate_hz':m.get('configuration',{}).get('probe_hz'),
+                       'duration_s':m.get('duration_s'), 'warmup_s':m.get('warmup_s'),
+                       'cooldown_s':m.get('cooldown_s')}),sort_keys=True),
+                   json.dumps(m.get('urllc_background'), sort_keys=True))
             grouped.setdefault(key, {}).setdefault(m['policy'], []).append((report, probe))
     output = []
     contrasts = [('B−A', {'B': 1, 'A': -1}), ('D−C', {'D': 1, 'C': -1}),
@@ -203,9 +315,12 @@ def compare_policies(reports):
             continue
         item = {'direction': key[0], 'offered_mbps': float(key[1]), 'slice': key[2],
                 'configuration_signature': key[3], 'cohort': key[4],
+                'probe_profile': json.loads(key[5]),
                 'policy_summary': {}, 'contrasts': [],
                 'metric': '每個獨立輪次 p95 的平均差（不是將所有封包混合後的 p95）',
                 'ci_method': '5000次輪次 bootstrap，95% percentile interval；至少5個獨立輪次／完整配對區組才輸出區間'}
+        if key[6] != 'null':
+            item['urllc_background'] = json.loads(key[6])
         for policy, rows in policies.items():
             phases = [p['phases']['measure'] for _, p in rows]
             latencies = [p['successful_rtt_ms']['p95'] for p in phases if p['successful_rtt_ms']['p95'] is not None]
@@ -287,17 +402,75 @@ def text_report(result):
             lines.append(f'{name}: {measure["reply"]}/{measure["sent"]}；RTT p50={_number(rtt["p50"])} ms，p95={_number(rtt["p95"])} ms，max={_number(rtt["max"])} ms')
             over = [f'{r["threshold_ms"]:g}ms: {_rate(r["per_sent"])}' for r in measure['thresholds'] if r['per_sent'] is not None]
             lines.append('超標率（以已送為分母） ' + ' / '.join(over))
+        if m.get('urllc_background'):
+            load = report.get('urllc_load_delivery')
+            if load:
+                lines.append(f'URLLC 背景接收：{_number(load["received_mbps"] * 1000)} kbps，'
+                             f'掉包 {_number(load["lost_percent"])}%')
+            timing = m.get('urllc_timing')
+            overlap = report.get('urllc_overlap', {})
+            if timing and overlap:
+                start = (timing['overlap_start_mono_ns'] - m['start_mono_ns']) / 1e9
+                end = (timing['overlap_end_mono_ns'] - m['start_mono_ns']) / 1e9
+                rtt = ' / '.join(f'{name} {_number(stat["successful_rtt_ms"]["p95"])} ms'
+                                 for name, stat in overlap.items())
+                lines.append(f'URLLC 背景重疊區間 {start:.2f}–{end:.2f}s 的 RTT p95：{rtt}')
         blocks.append('\n'.join(lines))
     return '\n\n'.join(blocks)
 
 
-def write_report(paths, output):
-    result = analyze(paths)
+def rtt_rows(manifest, slice_name, rows):
+    """Retain each main-phase attempt, using the common probe origin on the time axis."""
+    origin = manifest.get('start_mono_ns')
+    if origin is None:
+        return
+    timing = manifest.get('urllc_timing', {})
+    lo, hi = timing.get('overlap_start_mono_ns'), timing.get('overlap_end_mono_ns')
+    sends = {r['seq']: r for r in rows if r['event'] == 'sent' and r.get('phase') == 'measure'}
+    outcomes = {r['seq']: r for r in rows if r['event'] == 'sample' and r.get('phase') == 'measure'}
+    for seq in sorted(sends.keys() | outcomes.keys()):
+        send = sends.get(seq, {})
+        outcome = outcomes.get(seq, {})
+        actual = send.get('send_mono_ns')
+        scheduled = send.get('scheduled_mono_ns', outcome.get('scheduled_mono_ns', actual))
+        status = outcome.get('outcome', 'unfinished')
+        rtt = outcome.get('rtt_ms') if status == 'reply' else None
+        if rtt is not None and (not math.isfinite(rtt) or rtt < 0):
+            rtt = None
+        overlap = int(lo <= actual < hi) if None not in (lo, hi, actual) else None
+        yield [manifest['run'], manifest.get('policy'), slice_name, seq,
+               f'{(scheduled-origin)/1e9:.9f}' if scheduled is not None else None,
+               f'{(actual-origin)/1e9:.9f}' if actual is not None else None,
+               f'{rtt:.6f}' if rtt is not None else None, status, overlap]
+
+
+def write_report(paths, output, announce=True, rtt_csv=False):
     output = Path(output)
-    output.mkdir(parents=True, exist_ok=True)
+    with TemporaryFile(mode='w+', newline='', encoding='utf-8') as series:
+        writer = csv.writer(series, lineterminator='\n')
+        writer.writerow(['run', 'policy', 'slice', 'seq', 'scheduled_s', 'send_s', 'rtt_ms', 'outcome',
+                         'urllc_overlap'])
+        header_end = series.tell()
+
+        def collect(manifest, name, rows):
+            if rtt_csv or manifest.get('urllc_background'):
+                writer.writerows(rtt_rows(manifest, name, rows))
+
+        result = analyze(paths, on_probe=collect)
+        has_series = series.tell() > header_end
+        if rtt_csv and not has_series:
+            raise ValueError('逐封包 RTT 需要包含探測紀錄的 RAN 封存檔或原始角色目錄')
+        output.mkdir(parents=True, exist_ok=True)
+        if has_series:
+            series.seek(0)
+            with (output / 'rtt.csv').open('w', newline='', encoding='utf-8') as destination:
+                shutil.copyfileobj(series, destination)
     atomic_json(output / 'summary.json', result)
     (output / 'report.html').unlink(missing_ok=True)
     (output / 'report.txt').write_text(text_report(result), encoding='utf-8')
-    print(text_report(result), flush=True)
-    print(f'\n文字報告：{output / "report.txt"}', flush=True)
+    if announce:
+        print(text_report(result), flush=True)
+        print(f'\n文字報告：{output / "report.txt"}', flush=True)
+        if has_series:
+            print(f'逐封包 RTT：{output / "rtt.csv"}', flush=True)
     return result

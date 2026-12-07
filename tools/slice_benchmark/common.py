@@ -16,7 +16,7 @@ POLICIES = {
     'D': {'embb': [0, 50, 10], 'urllc': [0, 100, 200]},
 }
 THRESHOLDS_MS = [10, 20, 50, 100, 200, 500, 1000]
-LOAD_FACTORS = (0.0, 0.25, 0.5)
+LOAD_FACTORS = (0.0, 0.05, 0.10, 0.15, 0.20, 0.25)
 ROLES = ('server', 'ran', 'user', 'core', 'edge')
 
 
@@ -61,7 +61,7 @@ class Log:
     def __init__(self, path):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.stream = path.open('x', buffering=1)
+        self.stream = path.open('w' if str(path) == os.devnull else 'x', buffering=1)
 
     def write(self, event, **fields):
         row = dict(event=event, wall_ns=time.time_ns(), mono_ns=time.monotonic_ns(), **fields)

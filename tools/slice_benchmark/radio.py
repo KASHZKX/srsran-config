@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import shutil
 import socket
 import subprocess
 import time
@@ -13,6 +14,7 @@ import uuid
 
 from .common import POLICIES, atomic_json, command, sha256
 from .lifecycle import Run, identity, pdu
+from .storage import discard, quiet_radio_configs, source_config
 
 
 def fresh_id(prefix):
@@ -67,8 +69,9 @@ def active_du():
     path = Path(record['argv'][record['argv'].index('-c') + 1])
     if not path.is_absolute():
         path = (Path(f'/proc/{record["pid"]}/cwd').resolve() / path).resolve()
-    return {'path': path, 'policy': policy_values(path), 'sha256': sha256(path),
-            'invariant_sha256': invariant_hash(path), 'pid': record['pid'],
+    source = source_config(path)
+    return {'path': path, 'policy': policy_values(path), 'sha256': sha256(source),
+            'invariant_sha256': invariant_hash(source), 'pid': record['pid'],
             'process_start': identity(record['pid'])}
 
 
@@ -102,8 +105,9 @@ class Radio:
     # Keep the RF graph alive while UE shutdown/deregistration is attempted.
     STOP_ORDER = ('ue2', 'ue', 'gnu', 'du', 'up', 'cp')
 
-    def __init__(self, repo, root, control, cfg):
+    def __init__(self, repo, root, control, cfg, debug=False):
         self.repo, self.root, self.control, self.cfg = Path(repo), Path(root), Path(control), cfg
+        self.debug = debug
         self.run = None
         self.children = {}
         self.lock = None
@@ -117,7 +121,11 @@ class Radio:
         pointer = self.control / 'radio.json'
         if pointer.exists():
             prior = json.loads(pointer.read_text())
-            old = Run(self.root, prior['run'], 'ran')
+            prior_root = Path(prior.get('root', self.root))
+            if (prior_root / prior['run'] / 'ran/state.json').exists():
+                old = Run(prior_root, prior['run'], 'ran')
+            else:
+                return
             if old.state.get('radio_manager') and old.state.get('processes'):
                 self.run = old
                 print('已讀取上次入口的程序紀錄；由你執行 radio-stop 後再 radio A 重啟。不會自動重啟。', flush=True)
@@ -141,7 +149,7 @@ class Radio:
         if owner.pw_uid == 0:
             raise ValueError('需要原始一般使用者執行 GNU Radio；請使用 sudo 從 ubuntu 啟動')
         name = fresh_id('radio-' + policy)
-        data_parent = self.root / 'radio'
+        data_parent = self.root / ('radio' if self.debug else '.runtime')
         if not data_parent.exists():
             data_parent.mkdir(parents=True, mode=0o755)
             data_parent.chmod(0o755)
@@ -149,14 +157,19 @@ class Radio:
         data.mkdir(mode=0o755)
         data.chmod(0o755)
         os.chown(data, owner.pw_uid, owner.pw_gid)
-        self.run = Run(self.root, name, 'ran')
-        self.run.state.update(radio_manager=True, policy=policy, data_directory=str(data), du_sha256=sha256(config))
+        runtime_root = self.root if self.debug else self.control / 'work'
+        self.run = Run(runtime_root, name, 'ran')
+        self.run.state.update(radio_manager=True, policy=policy, data_directory=str(data),
+                              du_sha256=sha256(config), debug=self.debug, temporary=not self.debug)
         self.run.save()
-        atomic_json(self.control / 'radio.json', {'run': name})
+        atomic_json(self.control / 'radio.json', {'run': name, 'root': str(runtime_root)})
         try:
+            config_dir = None if self.debug else quiet_radio_configs(self.repo, data / 'config', policy)
             for target in self.ORDER:
                 argv = ['make', '-C', str(self.repo / 'multi-ue'), target, 'SUDO=', 'RUN_DIR=' + str(data)]
-                if target == 'du':
+                if config_dir is not None:
+                    argv.append('CONFIG_DIR=' + str(config_dir))
+                elif target == 'du':
                     argv.append('CONFIG_DIR=' + str(config.parent))
                 env = dict(os.environ)
                 options = {}
@@ -165,7 +178,8 @@ class Radio:
                     options.update(user=owner.pw_uid, group=owner.pw_gid,
                                    extra_groups=os.getgrouplist(owner.pw_name, owner.pw_gid))
                 print(f'啟動 {target} …', flush=True)
-                self.children[target] = self.run.spawn(target, argv, self.run.directory / (target + '.console'),
+                output = self.run.directory / (target + '.console') if self.debug else os.devnull
+                self.children[target] = self.run.spawn(target, argv, output,
                     env=env, stdin=subprocess.PIPE, **options)
                 if target in ('cp', 'up', 'du', 'gnu'):
                     time.sleep(.3)
@@ -174,7 +188,8 @@ class Radio:
             while time.monotonic() < deadline:
                 for name, process in self.children.items():
                     if process.poll() is not None:
-                        raise RuntimeError(f'{name} 提早結束；查看 {self.run.directory / (name + ".console")}')
+                        hint = str(self.run.directory / (name + '.console')) if self.debug else '使用 radio --debug 重現以取得日誌'
+                        raise RuntimeError(f'{name} 提早結束；{hint}')
                 try:
                     addresses = check_pdu(self.cfg)
                     self.run.state['pdu'] = addresses
@@ -186,7 +201,8 @@ class Radio:
                 time.sleep(1)
             raise RuntimeError('雙 UE 等待逾時：' + last_error)
         except BaseException:
-            self.save_startup_diagnostics(data)
+            if self.debug:
+                self.save_startup_diagnostics(data)
             self.stop()
             raise
 
@@ -221,7 +237,15 @@ class Radio:
                 pass
         self.children.clear()
         self.run.cleanup()
-        print(f'本政策六個程序已停止，日誌保留：{self.run.state.get("data_directory", self.run.directory)}', flush=True)
+        if self.run.state.get('temporary'):
+            data = Path(self.run.state['data_directory'])
+            if data.is_symlink() or data.resolve().parent != (self.root / '.runtime').resolve():
+                raise ValueError('unexpected temporary radio data path; retained')
+            shutil.rmtree(data)
+            discard(self.run)
+            print('本政策六個程序已停止，暫存資料已清除。', flush=True)
+        else:
+            print(f'本政策六個程序已停止，日誌保留：{self.run.state.get("data_directory", self.run.directory)}', flush=True)
         self.run = None
 
     def close(self):

@@ -32,7 +32,7 @@ def manager_alive(record):
     return bool(record.get('start')) and identity(record['pid']) == record['start']
 
 
-def radio_start(repo, root, cfg, control, policy):
+def radio_start(repo, root, cfg, control, policy, debug=False):
     require_operator()
     prior = manager_record(control)
     if manager_alive(prior):
@@ -42,12 +42,13 @@ def radio_start(repo, root, cfg, control, policy):
     if pid == 0:
         os.close(read_fd)
         os.setsid()
-        log = Path(control) / 'radio-supervisor.log'
+        log = Path(control) / 'radio-supervisor.log' if debug else Path(os.devnull)
         fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         os.dup2(fd, 1); os.dup2(fd, 2); os.close(fd)
         null = os.open(os.devnull, os.O_RDONLY); os.dup2(null, 0); os.close(null)
-        manager = Radio(repo, root, control, cfg)
-        record = {'pid': os.getpid(), 'start': identity(os.getpid()), 'policy': policy, 'phase': 'starting', 'log': str(log)}
+        manager = Radio(repo, root, control, cfg, debug=debug)
+        record = {'pid': os.getpid(), 'start': identity(os.getpid()), 'policy': policy,
+                  'phase': 'starting', 'debug': debug, 'log': str(log) if debug else None}
         state_file = Path(control) / 'radio-supervisor.json'
         notified = False
         acquired = False
@@ -97,7 +98,8 @@ def radio_start(repo, root, cfg, control, policy):
         if not result['ok']:
             raise RuntimeError(result.get('error', 'RAN 啟動失敗'))
         print(f'RAN 政策 {policy} 已就緒，背景管理程序 PID={pid}；UE IP={result["pdu"]}', flush=True)
-        print('可直接執行 prepare-iperf、calibrate、trial 或 batch；結束時執行 radio-stop。', flush=True)
+        print('先執行 prepare，再執行 calibrate、trial 或 batch；結束時執行 radio-stop。', flush=True)
+        print('debug：保留 Radio 日誌與 PCAP。' if debug else '精簡模式：不保留 Radio 日誌與 PCAP。', flush=True)
     except KeyboardInterrupt:
         record = manager_record(control)
         if record.get('pid') == pid and manager_alive(record):
@@ -119,7 +121,7 @@ def radio_stop(repo, root, cfg, control):
                 final = manager_record(control)
                 if final.get('phase') == 'failed':
                     raise RuntimeError(final.get('error', 'RAN 停止失敗'))
-                print('RAN 已停止，日誌保留。', flush=True)
+                print('RAN 已停止。', flush=True)
                 return
             time.sleep(.2)
         raise RuntimeError('RAN 停止逾時；程序紀錄保留供檢查')

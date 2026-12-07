@@ -11,9 +11,9 @@ from urllib.parse import urlsplit
 
 from .common import Log, positive, run_id
 
-# Entire UDP application payload is exactly 128 bytes in both directions.
+# Entire UDP application payload is exactly 150 bytes in both directions.
 HEADER = struct.Struct('!4sB3x16sQqqqq')
-SIZE = 128
+SIZE = 150
 MAGIC = b'SBM1'
 
 
@@ -64,76 +64,7 @@ async def echo(bind, port, output, seconds=None):
         log.close()
 
 
-class Client(asyncio.DatagramProtocol):
-    def __init__(self, log, token, timeout, max_pending):
-        self.log, self.token = log, token
-        self.timeout, self.max_pending = timeout, max_pending
-        self.pending, self.finished = {}, {}
-
-    def connection_made(self, transport):
-        self.transport = transport
-
-    def send(self, seq, scheduled_ns, phase):
-        if len(self.pending) >= self.max_pending:
-            self.log.write('sample', seq=seq, phase=phase, outcome='unsent_capacity',
-                           scheduled_mono_ns=scheduled_ns)
-            return
-        wall, mono = time.time_ns(), time.monotonic_ns()
-        timer = asyncio.get_running_loop().call_later(self.timeout, self.expire, seq)
-        self.pending[seq] = (wall, mono, phase, scheduled_ns, timer)
-        self.transport.sendto(packet(self.token, seq, wall))
-        self.log.write('sent', seq=seq, phase=phase, send_wall_ns=wall,
-                       send_mono_ns=mono, scheduled_mono_ns=scheduled_ns,
-                       schedule_lag_ms=(mono - scheduled_ns) / 1e6)
-
-    def expire(self, seq):
-        record = self.pending.pop(seq, None)
-        if record:
-            self.finished[seq] = 'timeout'
-            self.log.write('sample', seq=seq, phase=record[2], outcome='timeout',
-                           deadline_ms=self.timeout * 1000)
-
-    def datagram_received(self, data, peer):
-        wall, mono = time.time_ns(), time.monotonic_ns()
-        try:
-            response, token, seq, t1, t2, t3, processing = unpack(data)
-            if not response or token != self.token:
-                raise ValueError('wrong session/direction')
-            record = self.pending.get(seq)
-            if record is None:
-                self.log.write('late' if self.finished.get(seq) == 'timeout' else 'duplicate_or_unknown',
-                               seq=seq, peer=list(peer))
-                return
-            if t1 != record[0] or processing < 0:
-                raise ValueError('invalid timestamps')
-            # Check the absolute deadline even when the event loop's timeout
-            # callback has been delayed by VM scheduling.
-            if mono - record[1] >= self.timeout * 1e9:
-                self.expire(seq)
-                self.log.write('late', seq=seq, peer=list(peer))
-                return
-            self.pending.pop(seq)
-            record[4].cancel()
-            rtt = mono - record[1]
-            self.finished[seq] = 'reply'
-            self.log.write('sample', seq=seq, phase=record[2], outcome='reply',
-                           rtt_ms=rtt / 1e6, remote_processing_ms=processing / 1e6,
-                           adjusted_rtt_ms=(rtt - processing) / 1e6,
-                           t1_wall_ns=t1, t2_wall_ns=t2, t3_wall_ns=t3, t4_wall_ns=wall,
-                           forward_uncorrected_ms=(t2 - t1) / 1e6,
-                           reverse_uncorrected_ms=(wall - t3) / 1e6,
-                           clock_jump_suspected=(abs((wall - t1) - rtt) > 1_000_000
-                                                 or abs((t3 - t2) - processing) > 1_000_000
-                                                 or t3 < t2))
-        except (ValueError, struct.error):
-            self.log.write('invalid_reply', peer=list(peer))
-
-    def error_received(self, error):
-        # UDP ICMP errors cannot reliably be attributed to one sequence number.
-        self.log.write('socket_error', detail=str(error))
-
-
-async def schedule(send, log, duration, warmup, rate, cooldown=0):
+async def schedule(send, log, duration, warmup, rate, cooldown=0, start_ns=None):
     positive(duration)
     positive(rate)
     if warmup < 0 or not math.isfinite(warmup):
@@ -141,7 +72,7 @@ async def schedule(send, log, duration, warmup, rate, cooldown=0):
     if cooldown < 0 or not math.isfinite(cooldown):
         raise ValueError('cooldown must be finite and nonnegative')
     period = 1 / rate
-    start = time.monotonic()
+    start = time.monotonic() if start_ns is None else start_ns / 1e9
     count = math.ceil((warmup + duration + cooldown) * rate)
     def phase_for(seq):
         return 'warmup' if seq * period < warmup else (
@@ -167,24 +98,8 @@ async def schedule(send, log, duration, warmup, rate, cooldown=0):
 
 
 async def udp(args):
-    token = hashlib.sha256(run_id(args.run).encode()).digest()[:16]
-    log = Log(args.output)
-    transport, client = await asyncio.get_running_loop().create_datagram_endpoint(
-        lambda: Client(log, token, args.timeout, args.max_pending),
-        local_addr=(args.bind, 0), remote_addr=(args.host, args.port))
-    log.write('started', run=args.run, metric='udp_rtt', slice=args.slice,
-               rate_hz=args.rate, timeout_s=args.timeout, duration_s=args.seconds,
-               warmup_s=args.warmup, payload_bytes=SIZE, destination=[args.host, args.port],
-               clock_note='OWD values are unvalidated until paired clock logs pass the report gate')
-    try:
-        count = await schedule(client.send, log, args.seconds, args.warmup, args.rate, getattr(args, 'cooldown', 0))
-        await asyncio.sleep(args.timeout + .1)
-        log.write('finished', scheduled=count)
-    finally:
-        for record in client.pending.values():
-            record[4].cancel()
-        transport.close()
-        log.close()
+    from .udp_session import run
+    await run(args)
 
 
 async def read_body(reader, headers):

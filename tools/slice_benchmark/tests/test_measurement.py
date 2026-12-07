@@ -47,26 +47,19 @@ class Measurement(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(replies) + len(timed_out), len(sent))
             self.assertGreater(len(replies), 0)
             self.assertTrue(all(r['rtt_ms'] >= r['remote_processing_ms'] for r in replies))
-            self.assertEqual(len(probe.packet(b'x'*16, 0, 123)), 128)
-            self.assertTrue(all(r['bytes'] == 128 for r in log.rows if 'bytes' in r))
+            self.assertEqual(len(probe.packet(b'x'*16, 0, 123)), 150)
+            self.assertTrue(all(r['bytes'] == 150 for r in log.rows if 'bytes' in r))
 
     async def test_reordering_duplicate_timeout_and_late(self):
-        log = MemoryLog()
-        client = probe.Client(log, b'x'*16, .01, 64)
-        class Sink:
-            def sendto(self, *args): pass
-        client.connection_made(Sink())
-        for seq in (0, 1, 2):
-            client.send(seq, time.monotonic_ns(), 'measure')
-        originals = {seq: row[0] for seq, row in client.pending.items()}
-        for seq in (1, 0, 1):
-            client.datagram_received(probe.packet(b'x'*16, seq, originals[seq], 1, 2, 1, True), ('127.0.0.1', 1))
-        await asyncio.sleep(.03)
-        client.datagram_received(probe.packet(b'x'*16, 2, originals[2], 1, 2, 1, True), ('127.0.0.1', 1))
-        self.assertEqual([r['seq'] for r in log.rows if r.get('outcome') == 'reply'], [1, 0])
-        self.assertEqual(sum(r['event'] == 'duplicate_or_unknown' for r in log.rows), 1)
-        self.assertEqual(sum(r.get('outcome') == 'timeout' for r in log.rows), 1)
-        self.assertEqual(sum(r['event'] == 'late' for r in log.rows), 1)
+        from slice_benchmark.tests.test_udp_session import capture_rows
+        from slice_benchmark.udp_session import reconcile
+        tx, rx = capture_rows([1,0,1,2], late={2})
+        rows = reconcile(tx,rx)
+        self.assertEqual([r['seq'] for r in rows if r.get('outcome')=='reply'],[0,1])
+        self.assertEqual(sum(r['event']=='duplicate_or_unknown' for r in rows),1)
+        self.assertEqual(sum(r['event']=='reordered' for r in rows),1)
+        self.assertEqual(sum(r.get('outcome')=='timeout' for r in rows),1)
+        self.assertEqual(sum(r['event']=='late' for r in rows),1)
 
     async def test_fixed_schedule_records_missed_slots_without_burst(self):
         log, sent = MemoryLog(), []
@@ -80,24 +73,16 @@ class Measurement(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(missed) + len(sent), count)
 
     async def test_remote_clock_step_keeps_rtt_and_absolute_deadline_rejects_late(self):
-        log = MemoryLog()
-        client = probe.Client(log, b'x'*16, 5, 64)
-        class Sink:
-            def sendto(self, *args): pass
-        client.connection_made(Sink())
-        client.send(0, time.monotonic_ns(), 'measure')
-        wall = client.pending[0][0]
-        client.datagram_received(probe.packet(b'x'*16, 0, wall, 2_000_000, 1_000_000, 100, True), ('127.0.0.1', 1))
-        reply = next(r for r in log.rows if r.get('outcome') == 'reply')
+        from slice_benchmark.tests.test_udp_session import capture_rows
+        from slice_benchmark.udp_session import reconcile
+        tx, rx = capture_rows([0,1],late={1})
+        rx[1]['t3_wall_ns']=-1000000
+        rows=reconcile(tx,rx)
+        reply=next(r for r in rows if r.get('outcome')=='reply')
         self.assertTrue(reply['clock_jump_suspected'])
-        self.assertGreaterEqual(reply['rtt_ms'], 0)
-        client.send(1, time.monotonic_ns(), 'measure')
-        record = client.pending[1]
-        client.pending[1] = (record[0], time.monotonic_ns()-6_000_000_000, *record[2:])
-        client.datagram_received(probe.packet(b'x'*16, 1, record[0], 1, 2, 1, True), ('127.0.0.1', 1))
-        record[4].cancel()
-        self.assertEqual(sum(r.get('outcome') == 'timeout' for r in log.rows), 1)
-        self.assertEqual(sum(r['event'] == 'late' for r in log.rows), 1)
+        self.assertEqual(reply['rtt_ms'],20)
+        self.assertEqual(sum(r.get('outcome')=='timeout' for r in rows),2)
+        self.assertEqual(sum(r['event']=='late' for r in rows),1)
 
     async def test_http_timeout_does_not_serialize_schedule(self):
         handlers = set()

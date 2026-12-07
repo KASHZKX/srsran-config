@@ -11,26 +11,44 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
-from slice_benchmark.batch import run_batch
+from slice_benchmark.batch import BATCH_FACTORS, BATCH_THRESHOLDS, run_batch, batch_columns, batch_row, numeric_row
+from slice_benchmark.config import load
+from slice_benchmark.common import LOAD_FACTORS
 from slice_benchmark.report import analyze_probe, text_report, write_report
 
 
 class Batch(unittest.TestCase):
-    def exercise(self, failure=None, radio_change=False, missing_calibration=False):
+    def test_default_cooldown_and_batch_only_excludes_zero(self):
+        self.assertEqual(load()['cooldown_s'],30)
+        self.assertEqual(load(Path(__file__).parents[1]/'configs/experiment.json')['cooldown_s'],30)
+        self.assertEqual(BATCH_FACTORS,(.05,.10,.15,.20,.25))
+        self.assertIn(0,LOAD_FACTORS)  # Standalone trial 0 remains supported.
+
+    def exercise(self, failure=None, radio_change=False, missing_calibration=False, debug=True, fail_at=2):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);control=root/'control';control.mkdir()
             calls=[]
             def measure(repo,root,cfg,control,policy,direction,factor,**options):
                 calls.append((factor,options))
-                if failure and len(calls)==2:
+                # No round may be published before its final trial has returned.
+                for table in (Path(root)/'exports').glob('batch-*/*C.txt'):
+                    self.assertEqual(len(table.read_text().splitlines()), 1+(len(calls)-1)//5)
+                if failure and len(calls)==fail_at:
                     if callable(failure):failure()
                     else:raise failure
                 name='unit-'+str(len(calls))
                 archive=Path(root)/'exports'/(name+'-ran.tar.gz')
-                archive.write_bytes(b'archive')
-                report=archive.parent/(name+'-report');report.mkdir()
+                if options['debug']:
+                    archive.write_bytes(b'archive')
+                report=Path(options['report_output']);report.mkdir(parents=True,exist_ok=True)
                 (report/'report.txt').write_text('completed '+name)
-                return archive
+                result=CompactReport().result(BATCH_THRESHOLDS)
+                measurement=result['reports'][0]
+                measurement.update(run=name,valid_for_comparison=True,
+                    load_delivery={'received_mbps':factor,'lost_percent':2.5} if factor else None)
+                result['status']='complete'
+                (report/'summary.json').write_text(json.dumps(result))
+                return report
             identity_calls=[]
             def ready(*args):
                 identity_calls.append(1)
@@ -44,22 +62,50 @@ class Batch(unittest.TestCase):
                        return_value={'run':'cal-original'}), \
                  patch('slice_benchmark.batch._readable_export'),patch('slice_benchmark.batch.trial',side_effect=measure), \
                  patch('sys.stdout',stream):
-                ok=run_batch(tmp,tmp,{},control,'A','ul',3)
+                ok=run_batch(tmp,tmp,{'thresholds_ms':[10,20,50,1000]},control,'A','ul',3,debug=debug)
             self.assertEqual(signal.getsignal(signal.SIGTERM),before_term)
-            records=[json.loads(p.read_text()) for p in (root/'exports').glob('batch-*.json')] if (root/'exports').exists() else []
-            summaries=[p.read_text() for p in (root/'exports').glob('batch-*.txt')] if (root/'exports').exists() else []
+            records=[json.loads(p.read_text()) for p in (root/'exports').glob('batch-*/summary.json')] if (root/'exports').exists() else []
+            summaries=[p.read_text() for p in sorted((root/'exports').glob('batch-*/*C.txt'),
+                        key=lambda p:float(p.stem[:-1]))] if (root/'exports').exists() else []
+            if not debug:
+                self.assertFalse(records)
+                self.assertFalse(list(root.rglob('*.tar.gz')))
+                for batch in (root/'exports').glob('batch-*'):
+                    self.assertEqual(len(list(batch.iterdir())),5)
+                self.assertFalse(list((root/'exports').glob('trial-*')))
+                self.assertFalse(list(control.glob('batch-report-*')))
+                if (control/'batch-progress.json').exists():
+                    records=[json.loads((control/'batch-progress.json').read_text())]
             return ok,calls,records,stream.getvalue(),summaries
 
-    def test_three_rounds_are_nine_ordered_trials_with_fresh_context(self):
+    def test_three_rounds_are_fifteen_ordered_trials_with_fresh_context(self):
         ok,calls,records,output,summaries=self.exercise()
         self.assertTrue(ok)
-        self.assertEqual([x[0] for x in calls],[0,.25,.5]*3)
-        self.assertEqual([x[1]['context']['repeat'] for x in calls],[1,1,1,2,2,2,3,3,3])
+        self.assertEqual(records[0]['factors'],[.05,.10,.15,.20,.25])
+        self.assertEqual([x[0] for x in calls],[.05,.10,.15,.20,.25]*3)
+        self.assertEqual([x[1]['context']['repeat'] for x in calls],[1]*5+[2]*5+[3]*5)
         self.assertTrue(all(x[1]['strict_report'] for x in calls))
         self.assertEqual(records[0]['status'],'complete')
-        self.assertEqual(len(records[0]['completed']),9)
-        self.assertEqual(summaries[0].count('completed unit-'),9)
+        self.assertEqual(len(records[0]['completed']),15)
+        self.assertEqual(records[0]['written_rounds'],3)
+        self.assertEqual(len(summaries),5)
+        self.assertTrue(all(len(text.splitlines())==4 for text in summaries))
+        for text in summaries:
+            self.assertEqual(text.splitlines()[0],','.join(batch_columns(BATCH_THRESHOLDS)))
+            for row in text.splitlines()[1:]:
+                self.assertEqual(len(row.split(',')),13)
+                for cell in row.split(','):float(cell)
         self.assertNotIn('實驗中斷，錯誤',output)
+
+    def test_default_retains_only_five_tables_and_small_control_progress(self):
+        ok,calls,records,output,summaries=self.exercise(debug=False)
+        self.assertTrue(ok)
+        self.assertEqual(len(calls),15)
+        self.assertTrue(all(not x[1]['debug'] for x in calls))
+        self.assertEqual(records[0]['status'],'complete')
+        self.assertTrue(all('archive' not in r for r in records[0]['completed']))
+        self.assertTrue(all(len(text.splitlines())==4 for text in summaries))
+        self.assertTrue(all('NaN' not in text for text in summaries))
 
     def test_error_stops_remaining_conditions_and_preserves_completed_trial(self):
         ok,calls,records,output,summaries=self.exercise(RuntimeError('iperf failed'))
@@ -68,7 +114,14 @@ class Batch(unittest.TestCase):
         self.assertEqual(len(records[0]['completed']),1)
         self.assertEqual(records[0]['error'],'iperf failed')
         self.assertEqual(output.splitlines().count('實驗中斷，錯誤'),1)
-        self.assertEqual(len(summaries),1)
+        self.assertEqual(records[0]['written_rounds'],0)
+        self.assertTrue(all(len(text.splitlines())==1 for text in summaries))
+
+    def test_failure_in_second_round_keeps_only_first_complete_round(self):
+        ok,calls,records,output,summaries=self.exercise(RuntimeError('failed'),fail_at=8,debug=False)
+        self.assertFalse(ok)
+        self.assertEqual(records[0]['written_rounds'],1)
+        self.assertTrue(all(len(text.splitlines())==2 for text in summaries))
 
     def test_ctrl_c_stops_batch_instead_of_continuing(self):
         ok,calls,records,output,_=self.exercise(KeyboardInterrupt())
@@ -88,22 +141,34 @@ class Batch(unittest.TestCase):
         self.assertEqual(records[0]['status'],'interrupted')
         self.assertEqual(output.splitlines().count('實驗中斷，錯誤'),1)
 
-    def test_missing_calibration_fails_before_even_zero_load_trial(self):
+    def test_missing_calibration_fails_before_first_load_trial(self):
         ok,calls,records,output,_=self.exercise(missing_calibration=True)
         self.assertFalse(ok);self.assertFalse(calls)
         self.assertEqual(output.splitlines().count('實驗中斷，錯誤'),1)
 
 
 class CompactReport(unittest.TestCase):
-    def result(self):
+    def result(self,thresholds=(10,20,50,1000)):
         rows=[{'event':'started'},{'event':'sent','seq':0,'phase':'measure','schedule_lag_ms':0},
               {'event':'sent','seq':1,'phase':'measure','schedule_lag_ms':0},
               {'event':'sample','seq':0,'phase':'measure','outcome':'reply','rtt_ms':20},
               {'event':'sample','seq':1,'phase':'measure','outcome':'timeout','deadline_ms':5000},
               {'event':'finished','scheduled':2}]
-        probe=analyze_probe(rows,[10,20,50,1000])
+        probe=analyze_probe(rows,thresholds)
         return {'reports':[{'run':'unit-A','manifest':{'policy':'A','direction':'ul','offered_mbps':0},
                             'probes':{'embb':probe,'urllc':probe}}]}
+
+    def test_numeric_batch_metrics_use_receiver_and_sent_denominators(self):
+        report=self.result()['reports'][0]
+        report['load_delivery']={'received_mbps':.41871689,'lost_percent':2.5}
+        values=batch_row(report,.1,[10,20,50,1000])
+        self.assertEqual(values,[20,20,20,100,50,50,50,.41871689,2.5,20,20,20])
+        self.assertFalse(any('no_reply' in column for column in batch_columns(BATCH_THRESHOLDS)))
+        zero=numeric_row(batch_row(report,0,[10,20,50,1000]))
+        self.assertIn(',NaN,NaN,',zero)
+        self.assertNotIn('%',zero)
+        report['load_delivery']=None
+        with self.assertRaisesRegex(ValueError,'接收端'):batch_row(report,.1,[10])
 
     def test_timeout_counts_in_thresholds_but_not_successful_rtt(self):
         result=self.result();p=result['reports'][0]['probes']['embb']['phases']['measure']

@@ -21,13 +21,13 @@
     "core": "core",
     "user": "user"
   },
-  "duration_s": 300,
-  "warmup_s": 30,
+  "duration_s": 60,
+  "warmup_s": 0,
   "cooldown_s": 30,
   "repetitions": 5,
-  "probe_hz": 10,
+  "probe_hz": 25,
   "request_timeout_s": 5,
-  "max_pending": 64,
+  "max_pending": 512,
   "thresholds_ms": [
     10,
     20,
