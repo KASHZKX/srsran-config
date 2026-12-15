@@ -25,7 +25,7 @@ from slice_benchmark.udp_session import background_coverage, reconcile
 def capture_rows(order,late=()):
     token='ff'*16
     tx=[dict(event='started',run='offline-test',slice='embb',token=token,worker_pid=1,
-             start_mono_ns=0,rate_hz=100,duration_s=.03,warmup_s=0,cooldown_s=0,timeout_s=5)]
+             start_mono_ns=0,rate_hz=100,duration_s=.03,warmup_s=0,cooldown_s=0,timeout_s=5,payload_bytes=150)]
     for seq in range(3):
         tx.append(dict(event='sent',seq=seq,phase='measure',send_wall_ns=seq+1,
                        send_mono_ns=seq*10000000,scheduled_mono_ns=seq*10000000,schedule_lag_ms=0))
@@ -295,22 +295,22 @@ class ThreeFlows(unittest.TestCase):
         from slice_benchmark.cli import condition
         from slice_benchmark.config import load
         from slice_benchmark.lifecycle import Run,tool_command
-        from slice_benchmark.common import POLICIES
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)
             with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
                 s.bind(('127.0.0.1',0));echo_port=s.getsockname()[1]
             with socket.socket() as s:
                 s.bind(('127.0.0.1',0));iperf_port=s.getsockname()[1]
+            cfg=load()
             policy=p/'du.yml'
             policy.write_text(yaml.safe_dump({'cell_cfg':{'slicing':[
-                {'sched_cfg':dict(zip(('min_prb_policy_ratio','max_prb_policy_ratio','priority'),POLICIES['A'][name]))}
+                {'sched_cfg':cfg['policies']['A'][name]}
                 for name in ('embb','urllc')]}}))
             cmdline=p/'cmdline';cmdline.write_bytes(b'/test/odu\0-c\0'+str(policy).encode()+b'\0')
-            cfg=load();cfg.update(camera_dn='127.0.0.1',mec='127.0.0.1',echo_port=echo_port,
+            cfg.update(probe_payload_bytes=192, embb_iperf_payload_bytes=1000, camera_dn='127.0.0.1',mec='127.0.0.1',echo_port=echo_port,
                 iperf_port=iperf_port,duration_s=.16,warmup_s=0,cooldown_s=.2,request_timeout_s=.1)
             services=[subprocess.Popen(tool_command('echo','--bind','127.0.0.1','--port',echo_port,
-                        '--output',os.devnull,'--seconds',20),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL),
+                        '--output',os.devnull,'--seconds',20,'--payload-bytes',192),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL),
                       subprocess.Popen(['iperf3','-s','-1','-B','127.0.0.1','-p',str(iperf_port),'-J'],
                         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)]
             try:
@@ -335,6 +335,9 @@ class ThreeFlows(unittest.TestCase):
                 returned=time.monotonic_ns()
                 manifest=json.loads((run.directory/'manifest.json').read_text())
                 self.assertTrue(manifest['background_coverage']['valid'])
+                self.assertEqual(manifest['probe_profile']['payload_bytes'], 192)
+                self.assertEqual(json.loads((run.directory/'iperf-client.json').read_text())
+                                 ['start']['test_start']['blksize'], 1000)
                 self.assertGreaterEqual(manifest['cooldown_mono_ns'],manifest['start_mono_ns']+160000000)
                 self.assertGreaterEqual(returned,manifest['cooldown_mono_ns']+200000000)
                 ports=[]
@@ -342,6 +345,7 @@ class ThreeFlows(unittest.TestCase):
                     rows=list(read_rows(run.directory/f'probe-{name}.jsonl'))
                     self.assertEqual(rows[0]['start_mono_ns'],manifest['start_mono_ns'])
                     self.assertEqual(rows[0]['expected_measure'],4)
+                    self.assertEqual(rows[0]['payload_bytes'],192)
                     self.assertNotEqual(rows[0]['worker_pid'],rows[0]['receiver_pid'])
                     self.assertTrue(any(r.get('outcome')=='reply' for r in rows))
                     ports.append(rows[0]['local_address'][1])

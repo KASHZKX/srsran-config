@@ -11,8 +11,8 @@ import sys
 import tarfile
 import time
 
-from .common import LOAD_FACTORS, POLICIES, ROLES, atomic_json, command, positive, run_id, sha256
-from .config import DEFAULTS, load
+from .common import POLICIES, ROLES, atomic_json, command, positive, run_id, sha256
+from .config import PRB_KEYS, load, trial_factors
 from .background import URLLC_FILE, receiver_delivery, urllc_command, urllc_options, urllc_timing
 
 
@@ -44,7 +44,7 @@ def parser():
             q.add_argument('--du-config', help='required on ran for stage 1; server stores the RAN hash separately')
             q.add_argument('--direction', choices=('ul', 'dl'), default='ul')
         if name == 'run':
-            q.add_argument('--bitrate-mbps', type=float, default=0)
+            q.add_argument('--bitrate-mbps', type=float)
             q.add_argument('--status-url')
             q.add_argument('--camera-profile', default='off')
             q.add_argument('--seconds', type=float)
@@ -54,23 +54,25 @@ def parser():
         q.add_argument('--run', type=run_id, required=True)
         q.add_argument('--bind', default='0.0.0.0' if name == 'udp' else None)
         q.add_argument('--output', required=True)
-        q.add_argument('--seconds', type=positive, default=DEFAULTS['duration_s'])
-        q.add_argument('--warmup', type=float, default=DEFAULTS['warmup_s'])
-        q.add_argument('--cooldown', type=float, default=DEFAULTS['cooldown_s'])
-        q.add_argument('--rate', type=positive, default=DEFAULTS['probe_hz'])
-        q.add_argument('--timeout', type=positive, default=5)
+        q.add_argument('--seconds', type=positive)
+        q.add_argument('--warmup', type=float)
+        q.add_argument('--cooldown', type=float)
+        q.add_argument('--rate', type=positive)
+        q.add_argument('--timeout', type=positive)
         if name == 'udp':
             q.add_argument('--start-file', help=argparse.SUPPRESS)
             q.add_argument('--keep-raw', action='store_true', help=argparse.SUPPRESS)
             q.add_argument('--host', required=True)
-            q.add_argument('--port', type=int, default=22100)
+            q.add_argument('--port', type=int)
+            q.add_argument('--payload-bytes', type=int, help=argparse.SUPPRESS)
             q.add_argument('--slice', choices=('embb', 'urllc'), required=True)
         else:
-            q.add_argument('--max-pending', type=int, default=DEFAULTS['max_pending'])
+            q.add_argument('--max-pending', type=int)
             q.add_argument('--url', required=True)
     q = sub.add_parser('echo')
     q.add_argument('--bind', required=True)
-    q.add_argument('--port', type=int, default=22100)
+    q.add_argument('--port', type=int)
+    q.add_argument('--payload-bytes', type=int, help=argparse.SUPPRESS)
     q.add_argument('--output', required=True)
     q.add_argument('--seconds', type=positive)
     q = sub.add_parser('monitor')
@@ -89,23 +91,25 @@ def parser():
     q.add_argument('policy', nargs='?', choices=POLICIES, default='A')
     sub.add_parser('radio-stop', help='停止本工具管理的RAN')
     sub.add_parser('radio-status', help='查看RAN管理狀態')
-    q = sub.add_parser('trial', help='單輪量測，例如 trial A ul 0.25')
+    q = sub.add_parser('trial', help='單輪量測，例如 trial A ul 0.25',
+                       usage='%(prog)s [政策] [ul|dl] [倍率] [--urllc] [--debug]')
     q.add_argument('policy', nargs='?', choices=POLICIES, default='A')
     q.add_argument('direction', nargs='?', choices=('ul','dl'), default='ul')
-    q.add_argument('factor', nargs='?', type=float, choices=LOAD_FACTORS, default=0)
-    q.add_argument('--seconds', type=positive)
-    q.add_argument('--warmup', type=float)
+    q.add_argument('factor', nargs='?', type=float, default=0)
+    q.add_argument('--seconds', type=positive, help=argparse.SUPPRESS)
+    q.add_argument('--warmup', type=float, help=argparse.SUPPRESS)
     sub.add_parser('prepare', aliases=['prepare-iperf'], help='RAN：只檢查本機與記錄 UE IP，不產生 iperf 流量')
-    sub.add_parser('calibrate', help='RAN：政策 A 的 UL/DL 各三次60秒容量校準')
-    q = sub.add_parser('batch', help='同政策由0.05至0.25C、step=0.05依序測試，可指定輪數')
+    sub.add_parser('calibrate', help='RAN：依設定檔校準政策 A 的 UL/DL 容量')
+    q = sub.add_parser('batch', help='依設定檔對同一政策做多輪量測',
+                       usage='%(prog)s [政策] [ul|dl] [--urllc] [--debug]')
     q.add_argument('policy_pos', nargs='?', choices=POLICIES)
     q.add_argument('direction_pos', nargs='?', choices=('ul','dl'))
-    q.add_argument('rounds_pos', nargs='?', type=int)
+    q.add_argument('rounds_pos', nargs='?', type=int, help=argparse.SUPPRESS)
     q.add_argument('--policy', choices=POLICIES)
     q.add_argument('--direction', choices=('ul','dl'))
-    q.add_argument('--rounds', type=int)
-    q.add_argument('--seconds', type=positive)
-    q.add_argument('--warmup', type=float)
+    q.add_argument('--rounds', type=int, help=argparse.SUPPRESS)
+    q.add_argument('--seconds', type=positive, help=argparse.SUPPRESS)
+    q.add_argument('--warmup', type=float, help=argparse.SUPPRESS)
     q = sub.add_parser('report', help='讀取 summary.json、報告目錄或既有封存檔，輸出中文分析')
     q.add_argument('--archive', nargs='+', required=True)
     q.add_argument('--output')
@@ -115,9 +119,10 @@ def parser():
                                       help='保留此命令的原始診斷資料與 tar')
     for name in ('trial', 'batch'):
         q = sub.choices[name]
-        q.add_argument('--urllc', metavar='RATE', help='加入 URLLC UDP 背景流量，例如 100K 或 0.3M')
-        q.add_argument('--urllc-start', type=float, metavar='秒', help='從正式量測起算的開始秒數（預設 15）')
-        q.add_argument('--urllc-seconds', type=int, metavar='秒', help='持續秒數（預設 15）')
+        q.add_argument('--urllc', nargs='?', const=True, metavar='RATE',
+                       help='依 experiment.json 加入 URLLC UDP 背景流量；舊 RATE 只核對設定值')
+        q.add_argument('--urllc-start', type=float, help=argparse.SUPPRESS)
+        q.add_argument('--urllc-seconds', type=int, help=argparse.SUPPRESS)
     return p
 
 
@@ -132,8 +137,7 @@ def condition(args, cfg, run):
     if policy_path:
         policy_cfg = yaml.safe_load(policy_path.read_text())
         got = [s['sched_cfg'] for s in policy_cfg['cell_cfg']['slicing']]
-        want = [dict(zip(('min_prb_policy_ratio', 'max_prb_policy_ratio', 'priority'),
-                         POLICIES[args.policy][s])) for s in ('embb', 'urllc')]
+        want = [cfg['policies'][args.policy][s] for s in ('embb', 'urllc')]
         if got != want:
             raise ValueError('--du-config does not match --policy')
     # Capture the running DU command line; a file alone does not prove active policy.
@@ -164,7 +168,8 @@ def condition(args, cfg, run):
     if not math.isfinite(args.bitrate_mbps) or args.bitrate_mbps < 0:
         raise ValueError('bitrate must be finite and nonnegative')
     manifest = dict(run=run.name, stage=args.stage, policy=args.policy,
-                    policy_values=POLICIES[args.policy], configuration=cfg,
+                    policy_values={kind: [settings[key] for key in PRB_KEYS]
+                                   for kind, settings in cfg['policies'][args.policy].items()}, configuration=cfg,
                     du_config=str(policy_path) if policy_path else None,
                     du_sha256=sha256(policy_path) if policy_path else None,
                     duration_s=duration, warmup_s=warmup, cooldown_s=cfg['cooldown_s'],
@@ -203,7 +208,7 @@ def condition(args, cfg, run):
                             '--host', dest, '--bind', source, '--port', cfg['echo_port'],
                             '--seconds', duration, '--warmup', warmup, '--cooldown', cfg['cooldown_s'],
                             '--rate', cfg['probe_hz'],
-                            '--timeout', cfg['request_timeout_s'], '--start-file', gate_path,
+                            '--timeout', cfg['request_timeout_s'], '--payload-bytes', cfg['probe_payload_bytes'], '--start-file', gate_path,
                             *(['--keep-raw'] if run.state.get('debug',False) else []),
                             '--output', run.directory / f'probe-{name}.jsonl')],
                           run.directory / f'probe-{name}.console')
@@ -217,12 +222,14 @@ def condition(args, cfg, run):
             if args.bitrate_mbps:
                 argv = ['ip', 'netns', 'exec', 'ue1', 'iperf3', '-c', cfg['camera_dn'],
                         '-p', cfg['iperf_port'], '-u', '-b', f'{args.bitrate_mbps}M',
-                        '-t', str(math.ceil(warmup + duration + 4)), '-J', '--get-server-output']
+                        '-l', cfg['embb_iperf_payload_bytes'],
+                        '-t', str(math.ceil(warmup + duration + cfg['embb_iperf_lead_s'] + cfg['embb_iperf_tail_s'])),
+                        '-i', cfg['iperf_interval_s'], '-J', '--get-server-output']
                 if args.direction == 'dl':
                     argv.append('-R')
                 children['background'] = run.spawn('background', argv, run.directory / 'iperf-client.json')
                 started.append('background')
-            common_start = time.monotonic_ns() + 2_000_000_000
+            common_start = time.monotonic_ns() + round(cfg['embb_iperf_lead_s'] * 1e9)
             measure_end = common_start + round((warmup + duration) * 1e9)
             gate = dict(run=run.name, start_mono_ns=common_start)
             if urllc_load:
@@ -233,8 +240,7 @@ def condition(args, cfg, run):
             manifest.update(probe_design='decoupled-v3', start_mono_ns=common_start,
                             cooldown_mono_ns=gate.get('cooldown_mono_ns'),
                             expected_measure_packets=math.ceil((warmup+duration)*cfg['probe_hz'])-math.ceil(warmup*cfg['probe_hz']))
-            from .probe import SIZE
-            manifest['probe_profile'] = dict(design='decoupled-v3', cooldown_mode='receive-only', capture_mode='fixed-memory-v1', payload_bytes=SIZE,
+            manifest['probe_profile'] = dict(design='decoupled-v3', cooldown_mode='receive-only', capture_mode='fixed-memory-v1', payload_bytes=cfg['probe_payload_bytes'],
                 rate_hz=cfg['probe_hz'], duration_s=duration, warmup_s=warmup,
                 cooldown_s=cfg['cooldown_s'], timeout_s=cfg['request_timeout_s'])
             atomic_json(target, manifest)
@@ -349,26 +355,28 @@ def condition(args, cfg, run):
 def main():
     command_parser = parser()
     args = command_parser.parse_args()
-    if args.command == 'batch':
-        args.policy = args.policy or args.policy_pos or 'A'
-        args.direction = args.direction or args.direction_pos or 'ul'
-        args.rounds = args.rounds if args.rounds is not None else (args.rounds_pos if args.rounds_pos is not None else 3)
     try:
         if args.command == 'report':
             from .report import write_report
             write_report(args.archive, args.output or (str(args.archive[0]) + '-report'), rtt_csv=args.rtt_csv)
             return
-        config_path = args.config
-        if config_path is None and args.command in ('serve', 'observe', 'radio', 'radio-start', 'radio-stop', 'radio-status', 'trial', 'prepare', 'prepare-iperf', 'calibrate', 'batch'):
-            config_path = Path(__file__).parent / 'configs/experiment.json'
-        cfg = load(config_path)
+        cfg = load(args.config)
         urllc_load = None
+        if args.command in ('trial', 'batch', 'run'):
+            overrides = [(args.seconds, 'duration_s'), (args.warmup, 'warmup_s')]
+            if args.command == 'batch':
+                args.policy = args.policy or args.policy_pos or 'A'
+                args.direction = args.direction or args.direction_pos or 'ul'
+                overrides.extend((value, 'batch_rounds') for value in (args.rounds, args.rounds_pos))
+            if args.command == 'run':
+                overrides.append((args.bitrate_mbps, 'manual_run_bitrate_mbps'))
+            for value, key in overrides:
+                if value is not None and value != cfg[key]:
+                    command_parser.error(f'請在 experiment.json 設定 {key}，命令列不可覆蓋')
+            if args.command == 'run':
+                args.bitrate_mbps = cfg['manual_run_bitrate_mbps']
         if args.command in ('trial', 'batch'):
-            try:
-                urllc_load = urllc_options(args.urllc, args.urllc_start, args.urllc_seconds,
-                                           args.seconds if args.seconds is not None else cfg['duration_s'])
-            except ValueError as exc:
-                command_parser.error(str(exc))
+            urllc_load = urllc_options(cfg, args.urllc, args.urllc_start, args.urllc_seconds)
         if args.command in ('serve', 'observe', 'radio', 'radio-start', 'radio-stop', 'radio-status', 'trial', 'prepare', 'prepare-iperf', 'calibrate', 'batch'):
             from .workflow import serve, calibrate, control_directory, prepare_iperf
             repo = Path(__file__).resolve().parents[2]
@@ -387,12 +395,12 @@ def main():
             elif args.command == 'trial':
                 from .workflow import trial
                 trial(repo, args.root, cfg, control_directory(args.root), args.policy,
-                      args.direction, args.factor, args.seconds, args.warmup, strict_report=True, debug=args.debug,
+                      args.direction, args.factor, strict_report=True, debug=args.debug,
                       urllc_load=urllc_load)
             elif args.command == 'batch':
                 from .batch import run_batch
                 if not run_batch(repo, args.root, cfg, control_directory(args.root), args.policy,
-                                 args.direction, args.rounds, args.seconds, args.warmup, debug=args.debug,
+                                 args.direction, debug=args.debug,
                                  urllc_load=urllc_load):
                     raise SystemExit(1)
             elif args.command in ('prepare', 'prepare-iperf'):
@@ -406,7 +414,7 @@ def main():
             atomic_json(args.output, cfg)
         elif args.command == 'policies':
             from .policies import generate
-            print(json.dumps(generate(args.base, args.output), indent=2))
+            print(json.dumps(generate(args.base, args.output, cfg), indent=2))
         elif args.command == 'doctor':
             from .observe import doctor
             result = doctor(args.role, cfg, args.stage)
@@ -418,13 +426,23 @@ def main():
         elif args.command in ('udp', 'http', 'echo', 'monitor'):
             from . import probe, observe
             if args.command in ('udp', 'http'):
+                for arg, key in (('seconds', 'duration_s'), ('warmup', 'warmup_s'),
+                                 ('cooldown', 'cooldown_s'), ('rate', 'probe_hz'), ('timeout', 'request_timeout_s')):
+                    if getattr(args, arg) is None:
+                        setattr(args, arg, cfg[key])
                 if args.command == 'udp':
+                    args.port = cfg['echo_port'] if args.port is None else args.port
+                    args.payload_bytes = cfg['probe_payload_bytes'] if args.payload_bytes is None else args.payload_bytes
                     args.keep_raw = args.keep_raw or args.debug
-                if args.command == 'http' and args.max_pending <= 0:
-                    raise ValueError('max-pending must be positive')
+                if args.command == 'http':
+                    args.max_pending = cfg['max_pending'] if args.max_pending is None else args.max_pending
+                    if args.max_pending <= 0:
+                        raise ValueError('max-pending must be positive')
                 coro = getattr(probe, args.command)(args)
             elif args.command == 'echo':
-                coro = probe.echo(args.bind, args.port, args.output, args.seconds)
+                port = cfg['echo_port'] if args.port is None else args.port
+                payload_bytes = cfg['probe_payload_bytes'] if args.payload_bytes is None else args.payload_bytes
+                coro = probe.echo(args.bind, port, args.output, args.seconds, payload_bytes)
             else:
                 coro = observe.monitor(args.output, args.seconds, args.role, cfg)
             asyncio.run(coro)
@@ -439,7 +457,7 @@ def main():
                         if capacity is None:
                             raise ValueError('calibrate A UL/DL and set both capacities first')
                         positive(capacity)
-                        for fraction in LOAD_FACTORS:
+                        for fraction in trial_factors(cfg):
                             for policy in POLICIES:
                                 conditions.append(dict(policy=policy, direction=direction,
                                                        fraction=fraction, offered_mbps=capacity * fraction))

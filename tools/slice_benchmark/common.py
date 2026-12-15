@@ -9,14 +9,7 @@ import re
 import subprocess
 import time
 
-POLICIES = {
-    'A': {'embb': [0, 100, 10], 'urllc': [0, 100, 10]},
-    'B': {'embb': [0, 100, 10], 'urllc': [0, 100, 200]},
-    'C': {'embb': [0, 50, 10], 'urllc': [0, 100, 10]},
-    'D': {'embb': [0, 50, 10], 'urllc': [0, 100, 200]},
-}
-THRESHOLDS_MS = [10, 20, 50, 100, 200, 500, 1000]
-LOAD_FACTORS = (0.0, 0.05, 0.10, 0.15, 0.20, 0.25)
+POLICIES = ('A', 'B', 'C', 'D')
 ROLES = ('server', 'ran', 'user', 'core', 'edge')
 
 

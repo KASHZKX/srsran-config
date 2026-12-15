@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from slice_benchmark import probe
-from slice_benchmark.common import POLICIES, read_rows
+from slice_benchmark.common import read_rows
+from slice_benchmark.config import load
 from slice_benchmark.lifecycle import Run, identity
 from slice_benchmark.policies import generate
 
@@ -143,11 +144,11 @@ class Ownership(unittest.TestCase):
             output = Path(tmp)/'policies'
             generate(base, output)
             normalized = []
-            for name, expected in POLICIES.items():
+            for name, expected in load()['policies'].items():
                 cfg = yaml.safe_load((output/name/'du_zmq.yml').read_text())
                 for slice_cfg, key in zip(cfg['cell_cfg']['slicing'], ('embb','urllc')):
                     values = slice_cfg.pop('sched_cfg')
-                    self.assertEqual(list(values.values()), expected[key])
+                    self.assertEqual(values, expected[key])
                 normalized.append(cfg)
             self.assertTrue(all(cfg == normalized[0] for cfg in normalized))
             self.assertEqual(base.read_text(), (output/'original-du_zmq.yml').read_text())

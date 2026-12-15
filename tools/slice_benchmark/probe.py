@@ -11,18 +11,19 @@ from urllib.parse import urlsplit
 
 from .common import Log, positive, run_id
 
-# Entire UDP application payload is exactly 150 bytes in both directions.
+from .config import load
+
 HEADER = struct.Struct('!4sB3x16sQqqqq')
-SIZE = 150
+DEFAULT_PAYLOAD_BYTES = load()['probe_payload_bytes']
 MAGIC = b'SBM1'
 
 
-def packet(token, seq, t1, t2=0, t3=0, processing=0, response=False):
-    return HEADER.pack(MAGIC, int(response), token, seq, t1, t2, t3, processing).ljust(SIZE, b'\0')
+def packet(token, seq, t1, t2=0, t3=0, processing=0, response=False, *, payload_bytes=DEFAULT_PAYLOAD_BYTES):
+    return HEADER.pack(MAGIC, int(response), token, seq, t1, t2, t3, processing).ljust(payload_bytes, b'\0')
 
 
-def unpack(data):
-    if len(data) != SIZE:
+def unpack(data, payload_bytes=DEFAULT_PAYLOAD_BYTES):
+    if len(data) != payload_bytes:
         raise ValueError('wrong probe length')
     values = HEADER.unpack_from(data)
     if values[0] != MAGIC or values[1] not in (0, 1):
@@ -31,8 +32,9 @@ def unpack(data):
 
 
 class Echo(asyncio.DatagramProtocol):
-    def __init__(self, log):
+    def __init__(self, log, payload_bytes=DEFAULT_PAYLOAD_BYTES):
         self.log = log
+        self.payload_bytes = payload_bytes
 
     def connection_made(self, transport):
         self.transport = transport
@@ -40,22 +42,28 @@ class Echo(asyncio.DatagramProtocol):
     def datagram_received(self, data, peer):
         t2, m2 = time.time_ns(), time.monotonic_ns()
         try:
-            response, token, seq, t1, *_ = unpack(data)
+            response, token, seq, t1, *_ = unpack(data, self.payload_bytes)
             if response:
                 return
             t3, m3 = time.time_ns(), time.monotonic_ns()
-            self.transport.sendto(packet(token, seq, t1, t2, t3, m3 - m2, True), peer)
+            self.transport.sendto(packet(token, seq, t1, t2, t3, m3 - m2, True, payload_bytes=self.payload_bytes), peer)
             self.log.write('echo', token=token.hex(), seq=seq, peer=list(peer),
                            receive_wall_ns=t2, send_wall_ns=t3, processing_ns=m3 - m2)
         except (ValueError, struct.error):
             self.log.write('invalid_datagram', peer=list(peer), bytes=len(data))
 
 
-async def echo(bind, port, output, seconds=None):
+def validate_payload(payload_bytes):
+    if not HEADER.size <= payload_bytes <= 65507:
+        raise ValueError('invalid UDP probe payload size')
+
+
+async def echo(bind, port, output, seconds=None, payload_bytes=DEFAULT_PAYLOAD_BYTES):
+    validate_payload(payload_bytes)
     log = Log(output)
     transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
-        lambda: Echo(log), local_addr=(bind, port))
-    log.write('started', protocol='udp_echo', bind=bind, port=port, payload_bytes=SIZE)
+        lambda: Echo(log, payload_bytes), local_addr=(bind, port))
+    log.write('started', protocol='udp_echo', bind=bind, port=port, payload_bytes=payload_bytes)
     try:
         await asyncio.sleep(seconds) if seconds else await asyncio.Future()
     finally:

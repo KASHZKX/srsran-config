@@ -145,14 +145,13 @@ def start_services(run, cfg, stage, json_iperf=False, urllc=False):
         if run.role == 'server' and stage == 1:
             for name, address in (('embb', cfg['camera_dn']), ('urllc', cfg['mec'])):
                 run.spawn('echo-' + name, tool_command('echo', '--bind', address,
-                          '--port', cfg['echo_port'], '--output', output / f'echo-{name}.jsonl' if debug else os.devnull),
+                          '--port', cfg['echo_port'], '--payload-bytes', cfg['probe_payload_bytes'], '--output', output / f'echo-{name}.jsonl' if debug else os.devnull),
                           output / f'echo-{name}.console' if debug else os.devnull)
             servers = [('iperf-server', cfg['camera_dn'], cfg['iperf_port'])]
             if urllc:
-                from .background import URLLC_PORT
-                servers.append(('iperf-server-urllc', cfg['mec'], URLLC_PORT))
+                servers.append(('iperf-server-urllc', cfg['mec'], cfg['urllc_iperf_port']))
             for name, address, port in servers:
-                argv = ['iperf3', '-s', '-B', address, '-p', str(port), '-i', '1', '--forceflush']
+                argv = ['iperf3', '-s', '-B', address, '-p', str(port), '-i', str(cfg['iperf_interval_s']), '--forceflush']
                 if json_iperf:
                     argv.append('-J')
                 run.spawn(name, argv, output / f'{name}.console' if debug else os.devnull)

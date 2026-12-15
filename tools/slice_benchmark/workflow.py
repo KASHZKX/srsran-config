@@ -13,14 +13,17 @@ import statistics
 import tarfile
 import time
 
-from .common import LOAD_FACTORS, atomic_json, sha256
-from .background import URLLC_PORT
+from .common import atomic_json, sha256
+from .config import load, trial_factors
+from .background import URLLC_FILE, receiver_table
 from .lifecycle import Run, identity, setup, start_services
 from .observe import snapshot
 from .radio import fresh_id, require_host, require_ready_radio
-from .report import write_report
+from .report import (average_columns, average_line, average_values, measurement_settings,
+                     show_averages, write_experiment_probes)
 from .storage import discard
 
+CALIBRATION_KEYS = ('calibration_duration_s', 'calibration_repetitions', 'calibration_trim_s', 'iperf_interval_s')
 
 def control_directory(root):
     path = Path(root).resolve() / ('.control-' + str(os.geteuid()))
@@ -44,12 +47,23 @@ def readable_report(directory, repo):
         directory = Path(directory)
         directory.chmod(0o755)
         _readable_export(directory, repo)
-        files = [directory / name for name in ('summary.json', 'report.txt')]
-        if (directory / 'rtt.csv').is_file():
-            files.append(directory / 'rtt.csv')
-        for file in files:
-            file.chmod(0o644)
-            _readable_export(file, repo)
+        for file in directory.iterdir():
+            if file.is_file():
+                file.chmod(0o644)
+                _readable_export(file, repo)
+
+
+def retain_iperf(run, directory, direction):
+    # Keep original receiver interval values in iperf's text column layout.
+    for name, filename in (('embb', 'iperf-client.json'), ('urllc', URLLC_FILE)):
+        try:
+            data = json.loads((run.directory / filename).read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            continue
+        lines = receiver_table(data, direction)
+        if lines:
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / f'iperf-{name}.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 
 def new_run(root, name, role, debug=False):
@@ -60,7 +74,7 @@ def new_run(root, name, role, debug=False):
     return run
 
 
-def finish(run, cfg, repo):
+def finish(run, cfg, repo, announce=True):
     with run.lock():
         run.stop()
         if run.state.get('debug', True):
@@ -76,7 +90,8 @@ def finish(run, cfg, repo):
         with tarfile.open(archive, 'x:gz') as tar:
             tar.add(run.directory, arcname=f'{run.name}/{run.role}')
         _readable_export(archive, repo)
-    print(f'已停止、清理並保存原始資料：{archive}', flush=True)
+    if announce:
+        print(f'已停止、清理並保存原始資料：{archive}', flush=True)
     return archive
 
 
@@ -111,9 +126,7 @@ def serve(repo, root, cfg, observer=False, debug=False, urllc=False):
         from .observe import capture
         ports = [('u', cfg['echo_port']), ('t', cfg['iperf_port'])]
         if urllc:
-            if URLLC_PORT in (cfg['iperf_port'], cfg['echo_port']):
-                raise ValueError(f'URLLC iperf 埠 {URLLC_PORT} 與現有測試埠衝突')
-            ports.extend([('t', URLLC_PORT), ('u', URLLC_PORT)])
+            ports.extend([('t', cfg['urllc_iperf_port']), ('u', cfg['urllc_iperf_port'])])
         for kind, port in ports:
             result = capture(['ss', '-H', '-ln' + kind, f'sport = :{port}'])
             if result.get('returncode') != 0 or result.get('stdout', '').strip():
@@ -131,7 +144,7 @@ def serve(repo, root, cfg, observer=False, debug=False, urllc=False):
                 start_services(run, cfg, 1, json_iperf=role == 'server', urllc=urllc)
             print(f'{role} 已就緒。此終端保持開啟；整批實驗結束時按 Ctrl+C 自動收集與清理。', flush=True)
             if role == 'server':
-                endpoint = f'；URLLC {cfg["mec"]}:{URLLC_PORT}' if urllc else ''
+                endpoint = f'；URLLC {cfg["mec"]}:{cfg["urllc_iperf_port"]}' if urllc else ''
                 print(f'iperf：eMBB {cfg["camera_dn"]}:{cfg["iperf_port"]}{endpoint}', flush=True)
             if debug:
                 print(f'連續觀測 session：{run.name}\n每輪 RAN 有獨立 run ID；echo 依 run token、資源紀錄依時間區間對應。', flush=True)
@@ -149,7 +162,10 @@ def serve(repo, root, cfg, observer=False, debug=False, urllc=False):
             discard(run)
 
 
-def receiver_capacity(data, direction, duration=60):
+def receiver_capacity(data, direction, cfg=None):
+    cfg = load() if cfg is None else cfg
+    duration = cfg['calibration_duration_s']
+    trim = cfg['calibration_trim_s']
     if data.get('error'):
         raise ValueError('iperf3: ' + str(data['error']))
     receiver = data.get('server_output_json') if direction == 'ul' else data
@@ -162,18 +178,18 @@ def receiver_capacity(data, direction, duration=60):
         row = interval.get('sum', {})
         if row.get('sender') is not False or row.get('omitted', False):
             continue
-        if row.get('start', -1) < 5 - 1e-6 or row.get('end', math.inf) > duration - 5 + 1e-6:
+        if row.get('start', -1) < trim - 1e-6 or row.get('end', math.inf) > duration - trim + 1e-6:
             continue
         rate = row.get('bits_per_second', 0) / 1e6
         if math.isfinite(rate) and rate >= 0:
             values.append(rate)
-    if len(values) < max(5, (duration - 10) // 2):
+    if len(values) < max(5, (duration - 2 * trim) // (2 * cfg['iperf_interval_s'])):
         raise ValueError('接收端穩定區間不足，不能鎖定容量；保留原始檔供檢查')
     capacity = statistics.median(values)
     if capacity <= 0:
         raise ValueError('接收端容量為零，請先檢查服務與路徑')
-    return {'mbps': capacity, 'interval_samples': len(values), 'stable_start_s': 5,
-            'stable_end_s': duration - 5, 'source': 'server_receiver' if direction == 'ul' else 'client_receiver'}
+    return {'mbps': capacity, 'interval_samples': len(values), 'stable_start_s': trim,
+            'stable_end_s': duration - trim, 'source': 'server_receiver' if direction == 'ul' else 'client_receiver'}
 
 
 def calibration_signature(repo, cfg, du):
@@ -185,12 +201,20 @@ def calibration_signature(repo, cfg, du):
 
 
 def load_calibration(control, repo=None, cfg=None, du=None):
+    if cfg is not None and cfg['capacity_ul_mbps'] is not None:
+        return {'run': 'experiment.json', 'policy': 'A',
+                'signature': calibration_signature(repo, cfg, du) if repo is not None else None,
+                'capacity_ul_mbps': cfg['capacity_ul_mbps'], 'capacity_dl_mbps': cfg['capacity_dl_mbps']}
     file = Path(control) / 'calibration.json'
     if not file.exists():
         raise ValueError('尚未校準容量；先執行 prepare 準備，再執行 calibrate 開始 A 的 UL/DL 容量校準')
     result = json.loads(file.read_text())
     if repo is not None and result['signature'] != calibration_signature(repo, cfg, du):
         raise ValueError('無線／UE／路徑配置與校準時不同，請回政策 A 重新校準')
+    if cfg is not None and 'parameters' in result:
+        parameters = {key: cfg[key] for key in CALIBRATION_KEYS}
+        if result['parameters'] != parameters or result.get('policy_settings') != cfg['policies']['A']:
+            raise ValueError('容量校準參數或政策 A 已變更，請回政策 A 重新校準')
     return result
 
 
@@ -243,17 +267,20 @@ def calibrate(repo, root, cfg, control, debug=False):
         with run.lock():
             setup(run, cfg, 1)
             start_services(run, cfg, 1)
+            duration = cfg['calibration_duration_s']
+            repeats = cfg['calibration_repetitions']
+            trim = cfg['calibration_trim_s']
             for direction in ('ul', 'dl'):
-                for repeat in range(1, 4):
+                for repeat in range(1, repeats + 1):
                     name = f'tcp-{direction}-{repeat}'
-                    print(f'容量校準 {direction.upper()} {repeat}/3：60 秒；接收端穩定區間 5–55 秒 …', flush=True)
+                    print(f'容量校準 {direction.upper()} {repeat}/{repeats}：{duration} 秒；接收端穩定區間 {trim:g}–{duration-trim:g} 秒 …', flush=True)
                     argv = ['ip', 'netns', 'exec', 'ue1', 'iperf3', '-c', cfg['camera_dn'],
-                            '-p', str(cfg['iperf_port']), '-t', '60', '-i', '1', '-J', '--get-server-output']
+                            '-p', str(cfg['iperf_port']), '-t', str(duration), '-i', str(cfg['iperf_interval_s']), '-J', '--get-server-output']
                     if direction == 'dl':
                         argv.append('-R')
                     output = run.directory / (name + '.json')
                     process = run.spawn(name, argv, output)
-                    deadline = time.monotonic() + 80
+                    deadline = time.monotonic() + duration + 20
                     while process.poll() is None and time.monotonic() < deadline:
                         time.sleep(.2)
                     if process.poll() is None:
@@ -261,7 +288,7 @@ def calibrate(repo, root, cfg, control, debug=False):
                     data = json.loads(output.read_text())
                     if process.returncode:
                         raise RuntimeError('iperf3 失敗：' + str(data.get('error', process.returncode)))
-                    parsed = receiver_capacity(data, direction)
+                    parsed = receiver_capacity(data, direction, cfg)
                     record = dict(direction=direction, repeat=repeat, **parsed)
                     records.append(record)
                     atomic_json(run.directory / 'calibration-progress.json', records)
@@ -271,7 +298,9 @@ def calibrate(repo, root, cfg, control, debug=False):
                 'preparation': preparation,
                 'capacity_ul_mbps': statistics.median(r['mbps'] for r in records if r['direction'] == 'ul'),
                 'capacity_dl_mbps': statistics.median(r['mbps'] for r in records if r['direction'] == 'dl'),
-                'method': 'median of 3 run medians from receiver intervals, 5–55 s of each 60 s TCP test',
+                'method': 'median of TCP run medians from receiver intervals',
+                'parameters': {key: cfg[key] for key in CALIBRATION_KEYS},
+                'policy_settings': cfg['policies']['A'],
                 'records': records, 'du_sha256': du['sha256']}
             atomic_json(run.directory / 'calibration.json', result)
             atomic_json(Path(control) / 'calibration.json', result)
@@ -295,7 +324,7 @@ def calibrate(repo, root, cfg, control, debug=False):
         discard(run)
 
 
-def trial(repo, root, cfg, control, policy, direction, factor, seconds=None, warmup=None,
+def trial(repo, root, cfg, control, policy, direction, factor,
           context=None, strict_report=False, debug=False, report_output=None, urllc_load=None):
     from argparse import Namespace
     from .cli import condition
@@ -304,13 +333,13 @@ def trial(repo, root, cfg, control, policy, direction, factor, seconds=None, war
         raise ValueError('單輪量測請由操作者以 sudo 執行')
     du = require_ready_radio(cfg, policy)
     preparation = require_iperf_preparation(control, repo, cfg, du)
-    if factor not in LOAD_FACTORS:
-        raise ValueError('負載選 ' + '、'.join(f'{value:g}' for value in LOAD_FACTORS))
+    if factor not in trial_factors(cfg):
+        raise ValueError('負載選 ' + '、'.join(f'{value:g}' for value in trial_factors(cfg)))
     calibration = load_calibration(control, repo, cfg, du) if factor else None
     bitrate = factor * calibration[f'capacity_{direction}_mbps'] if factor else 0
     name = fresh_id(f'trial-{policy}-{direction}-{str(factor).replace(".","p")}')
     run = new_run(root, name, 'ran', debug)
-    archive = None
+    report = values = None
     measurement_finished = False
     failure = None
     try:
@@ -320,17 +349,10 @@ def trial(repo, root, cfg, control, policy, direction, factor, seconds=None, war
             atomic_json(run.directory / 'load-selection.json', {'factor': factor, 'offered_mbps': bitrate,
                         'calibration': calibration, 'preparation': preparation, 'radio_config': str(du['path'])})
             args = Namespace(stage=1, policy=policy, du_config=str(du['path']), direction=direction,
-                bitrate_mbps=bitrate, status_url=None, camera_profile='off', seconds=seconds, warmup=warmup,
+                bitrate_mbps=bitrate, status_url=None, camera_profile='off', seconds=None, warmup=None,
                 urllc_load=urllc_load,
                 experiment_context={'configuration_signature': calibration_signature(repo, cfg, du),
                     **(context or {})})
-            duration = seconds if seconds is not None else cfg['duration_s']
-            warming = warmup if warmup is not None else cfg['warmup_s']
-            print(f'\n開始 {name}\n政策 {policy} / {direction.upper()} / {factor:g}C = {bitrate:.3f} Mbps', flush=True)
-            if urllc_load:
-                print(f'URLLC {urllc_load["bitrate_bps"]/1000:g} kbps，正式量測第 '
-                      f'{urllc_load["start_s"]:g} 秒啟動，持續 {urllc_load["duration_s"]} 秒。', flush=True)
-            print(f'暖機 {warming:g}s + 量測 {duration:g}s + 冷卻 {cfg["cooldown_s"]:g}s；結束後自動報告與清理。', flush=True)
             condition(args, cfg, run)
             measurement_finished = True
     except BaseException as exc:
@@ -342,44 +364,51 @@ def trial(repo, root, cfg, control, policy, direction, factor, seconds=None, war
         atomic_json(run.directory / 'failure.json', failure)
         raise
     finally:
-        archive = finish(run, cfg, repo)
         report_dir = Path(report_output) if report_output is not None else Path(root) / 'exports' / (run.name + '-report')
+        result = None
+        record = {'kind': 'trial', 'report': str(report_dir), 'run': run.name, 'debug': debug,
+                  'status': 'failed'}
         try:
-            result = write_report([archive], report_dir, announce=report_output is None)
-            result.update(debug=debug, status='complete' if measurement_finished else 'failed')
-            if failure:
-                result.update(failure)
-            atomic_json(report_dir / 'summary.json', result)
-            readable_report(report_dir, repo)
-            if strict_report and measurement_finished:
-                probes = result['reports'][0]['probes']
-                if not {'embb', 'urllc'} <= set(probes) or any(p['status'] == 'incomplete' for p in probes.values()):
-                    raise ValueError('本輪量測紀錄不完整')
-                if result['reports'][0].get('valid_for_comparison') is False:
-                    details = '; '.join(result['reports'][0].get('invalid_reasons',[]))
-                    raise ValueError('本輪量測無效；摘要已保存，停止後續批次：' + details)
-            record = {'kind': 'trial', 'report': str(report_dir), 'run': run.name, 'debug': debug}
+            archive = finish(run, cfg, repo, announce=False)
             if debug:
                 record['archive'] = str(archive)
-            atomic_json(Path(control) / 'last-result.json', record)
+            retain_iperf(run, report_dir, direction)
+            result = write_experiment_probes(archive, report_dir)
+            report = result['reports'][0]
+            if measurement_finished:
+                if not report['valid_for_comparison'] or not {'embb', 'urllc'} <= report['probes'].keys():
+                    record['status'] = 'invalid'
+                    reasons = '、'.join(report['invalid_reasons']) or '缺少切片探測紀錄'
+                    raise ValueError(f'本輪量測無效。{reasons}')
+                values = average_values(report, bool(urllc_load))
+                if report_output is None:
+                    columns = ','.join(average_columns(bool(urllc_load)))
+                    (report_dir / 'summary.csv').write_text(columns + '\n' + average_line(values), encoding='utf-8')
+                    print(f'{name}｜政策 {policy}｜{direction.upper()}｜eMBB 背景 {factor:g}C（{bitrate:.6g} Mbps）', flush=True)
+                    print(measurement_settings(cfg, urllc_load), flush=True)
+                    print('平均報告', flush=True)
+                    show_averages(values)
+                    print(f'檔案位置 {report_dir}', flush=True)
+                    if debug:
+                        print(f'診斷封存 {archive}', flush=True)
+                record['status'] = 'complete'
         except (ValueError, OSError) as exc:
-            if not (report_dir / 'summary.json').exists():
-                report_dir.mkdir(parents=True, exist_ok=True)
-                atomic_json(report_dir / 'summary.json', {'run': run.name, 'status': 'failed',
-                            'debug': debug, **(failure or {'error': str(exc)})})
-                (report_dir / 'report.txt').write_text('實驗中斷，錯誤\n', encoding='utf-8')
-                readable_report(report_dir, repo)
-            else:
-                saved = json.loads((report_dir / 'summary.json').read_text())
-                saved.update(status='invalid' if measurement_finished else 'failed', error=str(exc))
-                atomic_json(report_dir / 'summary.json', saved)
-                readable_report(report_dir, repo)
+            if not failure:
+                failure = {'error': str(exc)}
             if strict_report and measurement_finished:
-                raise
-            if failure:
-                print(f'本輪失敗：{failure["error"]}；失敗摘要：{report_dir / "summary.json"}', flush=True)
-            else:
-                print(f'本輪尚無完整報告：{exc}', flush=True)
+                raise ValueError(f'{exc} 檔案位置 {report_dir}') from exc
         finally:
-            discard(run)
-    return report_dir
+            try:
+                if failure:
+                    record.update(failure)
+                if debug and report_dir.is_dir():
+                    details = dict(result or {}, **record)
+                    atomic_json(report_dir / 'summary.json', details)
+                if report_dir.is_dir():
+                    readable_report(report_dir, repo)
+                    if record['status'] != 'complete' and report_output is None and not measurement_finished:
+                        print(f'檔案位置 {report_dir}', flush=True)
+                atomic_json(Path(control) / 'last-result.json', record)
+            finally:
+                discard(run)
+    return report_dir, report, values

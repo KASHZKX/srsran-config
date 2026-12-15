@@ -1,25 +1,29 @@
-"""Options and timing for the optional URLLC iperf stream."""
+"""Background iperf options, timing and receiver output."""
+from decimal import Decimal
 import math
 import re
 import time
 
-URLLC_PORT = 5202
 URLLC_FILE = 'iperf-urllc-client.json'
 
 
-def urllc_options(rate, start, seconds, duration):
+def urllc_options(cfg, rate, start=None, seconds=None):
+    duration = cfg['duration_s']
     if rate is None:
         if start is not None or seconds is not None:
             raise ValueError('--urllc-start / --urllc-seconds 需要搭配 --urllc，例如 --urllc 100K')
         return None
-    match = re.fullmatch(r'(\d+(?:\.\d+)?)([KM]?)', rate.upper())
-    if not match:
-        raise ValueError('--urllc 請用正數 bps、K 或 M，例如 100K')
-    bps = float(match[1]) * {'': 1, 'K': 1_000, 'M': 1_000_000}[match[2]]
-    if not math.isfinite(bps) or bps < 1 or not bps.is_integer():
-        raise ValueError('--urllc 換算後必須為正整數 bps')
-    start = 15 if start is None else start
-    seconds = 15 if seconds is None else seconds
+    bps = Decimal(str(cfg['urllc_bitrate_kbps'])) * 1000
+    if bps != bps.to_integral_value() or bps < 1:
+        raise ValueError('urllc_bitrate_kbps must resolve to positive integer bps')
+    if rate is not True:
+        match = re.fullmatch(r'(\d+(?:\.\d+)?)([KM]?)', rate.upper())
+        if not match or Decimal(match[1]) * {'': 1, 'K': 1_000, 'M': 1_000_000}[match[2]] != bps:
+            raise ValueError('請在 experiment.json 設定 urllc_bitrate_kbps，再使用 --urllc')
+    for value, key in ((start, 'urllc_start_s'), (seconds, 'urllc_duration_s')):
+        if value is not None and value != cfg[key]:
+            raise ValueError(f'請在 experiment.json 設定 {key}')
+    start, seconds = cfg['urllc_start_s'], cfg['urllc_duration_s']
     if not math.isfinite(start) or start < 0 or seconds <= 0 or start + seconds > duration:
         raise ValueError('URLLC 開始秒數須 ≥ 0，持續秒數須 > 0，且兩者相加不能超過正式量測時間')
     return {'bitrate_bps': int(bps), 'start_s': start, 'duration_s': seconds}
@@ -27,25 +31,67 @@ def urllc_options(rate, start, seconds, duration):
 
 def urllc_command(cfg, direction, options, source):
     argv = ['ip', 'netns', 'exec', 'ue2', 'iperf3', '-B', source, '-c', cfg['mec'],
-            '-p', str(URLLC_PORT), '-u', '-b', str(options['bitrate_bps']),
-            '-l', '1200', '-t', str(options['duration_s']), '-i', '1', '-J', '--get-server-output']
+            '-p', str(cfg['urllc_iperf_port']), '-u', '-b', str(options['bitrate_bps']),
+            '-l', str(cfg['urllc_iperf_payload_bytes']), '-t', str(options['duration_s']),
+            '-i', str(cfg['iperf_interval_s']), '-J', '--get-server-output']
     if direction == 'dl':
         argv.append('-R')
     return argv
 
 
-def receiver_delivery(data):
-    """Use the receiver's summary for both normal and reverse iperf."""
+def receiver_summary(data):
     end = data.get('end', {})
     received = end.get('sum_received')
     if received is None and end.get('sum', {}).get('sender') is False:
         received = end['sum']
+    return received
+
+
+def receiver_delivery(data):
+    """Use the receiver's summary for both normal and reverse iperf."""
+    received = receiver_summary(data)
     if not received:
         return None
     return {'received_mbps': received.get('bits_per_second', 0) / 1e6,
             'lost_percent': received.get('lost_percent'), 'jitter_ms': received.get('jitter_ms'),
-            'tcp_retransmits': end.get('sum_sent', {}).get('retransmits'),
+            'tcp_retransmits': data.get('end', {}).get('sum_sent', {}).get('retransmits'),
             'note': 'iperf 全負載區間的接收端統計，與探測正式區間分開呈現'}
+
+
+def receiver_table(data, direction):
+    """Format the receiver's native UDP intervals in iperf's column order."""
+    receiver = (data.get('server_output_json') or {}) if direction == 'ul' else data
+    error = data.get('error') or receiver.get('error')
+    rows = []
+    for interval in receiver.get('intervals', []):
+        row = interval.get('sum', {})
+        if row.get('sender') is False and not row.get('omitted'):
+            streams = interval.get('streams') or [{}]
+            rows.append((streams[0].get('socket', 'SUM'), row))
+    total = receiver_summary(data)
+    if not rows and (error or not total):
+        return []
+
+    def format_row(stream_id, row):
+        start, end = row['start'], row['end']
+        interval = f'{start:.2f}-{end:.2f} sec'
+        transfer = f'{row["bytes"] / 1024:.2f} KBytes'
+        bitrate = f'{row["bits_per_second"] / 1000:.2f} Kbits/sec'
+        jitter = f'{row["jitter_ms"]:.3f} ms' if row.get('jitter_ms') is not None else '—'
+        lost = row.get('lost_packets')
+        total = row.get('packets')
+        percentage = row.get('lost_percent')
+        loss = f'{lost}/{total} ({percentage:.2f}%)' if None not in (lost, total, percentage) else '—'
+        return f'[{stream_id:>3}]  {interval:<19} {transfer:>14} {bitrate:>17} {jitter:>11} {loss:>22}'
+
+    heading = (f'[ ID]  {"Interval":<19} {"Transfer":>14} {"Bitrate":>17} {"Jitter":>11} '
+               f'{"Lost/Total Datagrams":>22}')
+    lines = [heading]
+    lines.extend(format_row(stream_id, row) for stream_id, row in rows)
+    if not error and total and total.get('sender') is not True:
+        stream_id = rows[0][0] if rows else total.get('socket', 'SUM')
+        lines.extend(['-' * len(heading), format_row(stream_id, total) + '  receiver'])
+    return lines
 
 
 def urllc_timing(data, anchor, requested, launched, measure_start, measure_end, seconds):

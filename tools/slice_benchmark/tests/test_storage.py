@@ -62,7 +62,9 @@ class Storage(unittest.TestCase):
                 for name in ('embb','urllc'):
                     rows=[{'event':'started'}, {'event':'sent','seq':0,'phase':'measure','schedule_lag_ms':0},
                           {'event':'sample','seq':0,'phase':'measure','outcome':'reply','rtt_ms':20},
-                          {'event':'finished','scheduled':1}]
+                          {'event':'sent','seq':1,'phase':'measure','schedule_lag_ms':0},
+                          {'event':'sample','seq':1,'phase':'measure','outcome':'timeout','deadline_ms':5000},
+                          {'event':'finished','scheduled':2}]
                     if missing_send:
                         rows=[{'event':'started'}, {'event':'sample','seq':0,'phase':'measure','outcome':'unsent_schedule'},
                               {'event':'finished','scheduled':1}]
@@ -70,14 +72,15 @@ class Storage(unittest.TestCase):
                 if failure:raise failure
             stack.enter_context(patch('slice_benchmark.cli.condition',side_effect=condition))
             if report_error:
-                stack.enter_context(patch('slice_benchmark.workflow.write_report',side_effect=ValueError('invalid raw data')))
+                stack.enter_context(patch('slice_benchmark.workflow.write_experiment_probes',side_effect=ValueError('invalid raw data')))
             # Keep platform ownership and cleanup real while bypassing only workflow's root check.
             stack.enter_context(patch('slice_benchmark.workflow.os.geteuid',return_value=0))
             real_discard=workflow.discard
             def discard(run):
                 with patch('os.geteuid',return_value=os.getuid()):real_discard(run)
             stack.enter_context(patch('slice_benchmark.workflow.discard',side_effect=discard))
-            with redirect_stdout(io.StringIO()):
+            screen=io.StringIO()
+            with redirect_stdout(screen):
                 if failure:
                     with self.assertRaises(type(failure)):
                         trial(root,root,cfg,control,'B','ul',0,debug=debug)
@@ -88,18 +91,29 @@ class Storage(unittest.TestCase):
                     trial(root,root,cfg,control,'B','ul',0,debug=debug,
                           report_output=control/'batch-report' if batch else None)
             reports=[control/'batch-report'] if batch else list((root/'exports').glob('trial-*-report'))
-            self.assertEqual(len(reports),1)
-            self.assertEqual({p.name for p in reports[0].iterdir()},{'report.txt','summary.json'})
-            summary=json.loads((reports[0]/'summary.json').read_text())
+            summary=json.loads((control/'last-result.json').read_text())
             if failure or report_error:self.assertEqual(summary['status'],'failed')
             if missing_send:
                 self.assertEqual(summary['status'],'invalid')
-                self.assertFalse(summary['reports'][0]['valid_for_comparison'])
+            if report_error:
+                self.assertFalse(reports)
+            else:
+                self.assertEqual(len(reports),1)
+                names={'rtt-embb.csv','rtt-urllc.csv'}
+                if debug:names.add('summary.json')
+                if not (failure or missing_send or batch):names.add('summary.csv')
+                self.assertEqual({p.name for p in reports[0].iterdir()},names)
+                if not missing_send:
+                    self.assertEqual((reports[0]/'rtt-embb.csv').read_text().splitlines(),
+                                     ['seq,rtt_ms,urllc_overlap','0,20,0','1,non,0'])
+                if 'summary.csv' in names:
+                    self.assertIn('平均報告',screen.getvalue())
+                    self.assertEqual(screen.getvalue().count('檔案位置'),1)
             if not debug:
                 self.assertFalse(list(root.rglob('*.tar.gz')))
                 self.assertFalse(list(root.glob('trial-*')))
                 self.assertFalse(list(root.rglob('probe-*.jsonl')))
-                if batch:
+                if batch or report_error:
                     self.assertFalse((root/'exports').exists())
                 else:
                     self.assertEqual({p.name for p in (root/'exports').iterdir()},{reports[0].name})
@@ -109,16 +123,18 @@ class Storage(unittest.TestCase):
                     self.assertTrue(any(m.name.endswith('probe-embb.jsonl') for m in archive))
                 self.assertTrue(list(root.glob('trial-*')))
             self.assertEqual((original/'old.log').read_text(),'keep')
-            if not report_error:
+            if debug and not report_error:
                 from slice_benchmark.report import analyze
-                self.assertEqual(analyze([reports[0]])['reports'],summary['reports'])
-                self.assertEqual(analyze([reports[0]/'summary.json'])['reports'],summary['reports'])
-            return summary
+                detailed=json.loads((reports[0]/'summary.json').read_text())
+                self.assertEqual(analyze([reports[0]])['reports'],detailed['reports'])
+                self.assertEqual(analyze([reports[0]/'summary.json'])['reports'],detailed['reports'])
+            if reports and (reports[0]/'summary.csv').exists():
+                return (reports[0]/'summary.csv').read_text()
 
     def test_default_reports_match_debug_and_raw_data_is_removed(self):
         normal=self.exercise_trial()
         debug=self.exercise_trial(debug=True)
-        self.assertEqual(normal['reports'][0]['probes'],debug['reports'][0]['probes'])
+        self.assertEqual(normal,debug)
 
     def test_batch_intermediate_report_stays_out_of_exports(self):
         self.exercise_trial(batch=True)
@@ -248,7 +264,7 @@ class RadioConfigs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);repo,source,original=self.fixture(root)
             before={str(p):sha256(p) for p in repo.rglob('*') if p.is_file()}
-            out=quiet_radio_configs(repo,root/'config','B')
+            out=quiet_radio_configs(repo,root/'config','B',load()['policies']['B'])
             effective=out/'du_zmq.yml'
             got=yaml.safe_load(effective.read_text())
             self.assertEqual(got['cell_cfg'],original['cell_cfg'])
@@ -265,11 +281,30 @@ class RadioConfigs(unittest.TestCase):
                 'pid':123,'argv':['odu','-c',str(effective)]}]),patch('slice_benchmark.radio.identity',return_value='pid-start'):
                 du=active_du()
             self.assertEqual(du['invariant_sha256'],invariant_hash(source))
-            self.assertEqual(du['sha256'],sha256(source))
+            self.assertEqual(du['sha256'],sha256(effective))
             self.assertEqual(du['policy'],'B')
             self.assertEqual(before,{str(p):sha256(p) for p in repo.rglob('*') if p.is_file()})
             effective.write_text(effective.read_text()+'# modified\n')
             with self.assertRaises(ValueError):source_config(effective)
+
+    def test_custom_policy_values_are_applied_to_the_staged_du(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            repo,source,original=self.fixture(root)
+            cfg=load()
+            cfg['policies']['B']['urllc']['priority']=120
+            out=quiet_radio_configs(repo,root/'config','B',cfg['policies']['B'])
+            effective=out/'du_zmq.yml'
+            staged=yaml.safe_load(effective.read_text())['cell_cfg']['slicing']
+            self.assertEqual(staged[1]['sched_cfg']['priority'],120)
+            self.assertEqual(yaml.safe_load(source.read_text()),original)
+            with patch('slice_benchmark.radio.radio_processes',return_value=[{
+                    'pid':123,'argv':['odu','-c',str(effective)]}]), \
+                 patch('slice_benchmark.radio.identity',return_value='pid-start'):
+                self.assertEqual(active_du(cfg)['policy'],'B')
+                with self.assertRaisesRegex(ValueError,'experiment.json'):
+                    active_du(load())
 
     def test_default_radio_uses_quiet_configs_devnull_and_removes_only_its_runtime(self):
         from types import SimpleNamespace
@@ -299,7 +334,7 @@ class RadioConfigs(unittest.TestCase):
             stack.enter_context(patch('slice_benchmark.radio.active_du',return_value={'policy':'B'}))
             stack.enter_context(patch('slice_benchmark.radio.time.sleep'))
             with redirect_stdout(io.StringIO()):
-                manager=Radio(repo,runtime,control,{})
+                manager=Radio(repo,runtime,control,load())
                 manager.start('B')
                 self.assertEqual([x[0] for x in calls],['cp','up','du','gnu','ue','ue2'])
                 self.assertTrue(all(x[2]==os.devnull for x in calls))

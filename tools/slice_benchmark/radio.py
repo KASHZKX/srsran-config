@@ -13,8 +13,9 @@ import time
 import uuid
 
 from .common import POLICIES, atomic_json, command, sha256
+from .config import load
 from .lifecycle import Run, identity, pdu
-from .storage import discard, quiet_radio_configs, source_config
+from .storage import discard, quiet_radio_configs, source_config, write_du
 
 
 def fresh_id(prefix):
@@ -27,17 +28,14 @@ def require_host(expected):
         raise ValueError(f'此命令請在 {expected} VM 執行；目前主機為 {actual}')
 
 
-def policy_values(path):
+def check_policy_config(path, policy):
     import yaml
     cfg = yaml.safe_load(Path(path).read_text())
     slices = cfg['cell_cfg']['slicing']
     if [(s['sst'], s['sd']) for s in slices] != [(1, 66051), (2, 1122867)]:
         raise ValueError('DU 的 UE／slice 對應不符本實驗')
-    values = [[s['sched_cfg'][key] for key in ('min_prb_policy_ratio', 'max_prb_policy_ratio', 'priority')] for s in slices]
-    for name, wanted in POLICIES.items():
-        if values == [wanted['embb'], wanted['urllc']]:
-            return name
-    raise ValueError('DU 配置不是 A/B/C/D 任一政策')
+    if [s['sched_cfg'] for s in slices] != [policy['embb'], policy['urllc']]:
+        raise ValueError('執行中的 DU 政策和 experiment.json 不符，請重啟 RAN')
 
 
 def invariant_hash(path):
@@ -61,7 +59,7 @@ def radio_processes():
     return records
 
 
-def active_du():
+def active_du(cfg=None):
     selected = [r for r in radio_processes() if Path(r['argv'][0]).name == 'odu']
     if len(selected) != 1 or '-c' not in selected[0]['argv']:
         raise ValueError('需要唯一的運作中 DU；先啟動或切換政策')
@@ -70,7 +68,11 @@ def active_du():
     if not path.is_absolute():
         path = (Path(f'/proc/{record["pid"]}/cwd').resolve() / path).resolve()
     source = source_config(path)
-    return {'path': path, 'policy': policy_values(path), 'sha256': sha256(source),
+    name = source.parent.name
+    if name not in POLICIES:
+        raise ValueError('需要 A/B/C/D 政策的 DU 配置；請使用 radio 啟動')
+    check_policy_config(path, (load() if cfg is None else cfg)['policies'][name])
+    return {'path': path, 'policy': name, 'sha256': sha256(path),
             'invariant_sha256': invariant_hash(source), 'pid': record['pid'],
             'process_start': identity(record['pid'])}
 
@@ -81,7 +83,7 @@ def require_ready_radio(cfg, policy=None):
                      else Path(r['argv'][0]).name for r in records)
     if counts != {'ocucp': 1, 'ocuup': 1, 'odu': 1, 'srsue': 2, 'gnu': 1}:
         raise ValueError('RAN 六個元件尚未完整就緒；請先由你執行 radio A 啟動 RAN')
-    current = active_du()
+    current = active_du(cfg)
     if policy is not None and current['policy'] != policy:
         raise ValueError(f'目前政策為 {current["policy"]}，本步要求 {policy}；請先由你重啟 Core／RAN 並選擇正確政策')
     current['pdu'] = check_pdu(cfg)
@@ -138,13 +140,13 @@ class Radio:
         return self.start(policy)
 
     def start(self, policy):
+        import yaml
         if os.geteuid() != 0:
             raise ValueError('RAN 命令請由操作者使用 sudo 執行')
         if radio_processes():
             raise ValueError('仍有舊 radio 程序；未啟動第二份')
         config = self.repo / 'benchmark/policies' / policy / 'du_zmq.yml'
-        if policy_values(config) != policy:
-            raise ValueError('政策檔內容與選擇不符')
+        settings = self.cfg['policies'][policy]
         owner = pwd.getpwnam(os.environ.get('SUDO_USER') or self.repo.owner())
         if owner.pw_uid == 0:
             raise ValueError('需要原始一般使用者執行 GNU Radio；請使用 sudo 從 ubuntu 啟動')
@@ -160,17 +162,22 @@ class Radio:
         runtime_root = self.root if self.debug else self.control / 'work'
         self.run = Run(runtime_root, name, 'ran')
         self.run.state.update(radio_manager=True, policy=policy, data_directory=str(data),
-                              du_sha256=sha256(config), debug=self.debug, temporary=not self.debug)
+                              debug=self.debug, temporary=not self.debug)
         self.run.save()
         atomic_json(self.control / 'radio.json', {'run': name, 'root': str(runtime_root)})
         try:
-            config_dir = None if self.debug else quiet_radio_configs(self.repo, data / 'config', policy)
+            config_dir = data / 'config'
+            if self.debug:
+                config_dir.mkdir()
+                write_du(config, config_dir / 'du_zmq.yml', yaml.safe_load(config.read_text()), settings)
+            else:
+                quiet_radio_configs(self.repo, config_dir, policy, settings)
+            self.run.state['du_sha256'] = sha256(config_dir / 'du_zmq.yml')
+            self.run.save()
             for target in self.ORDER:
                 argv = ['make', '-C', str(self.repo / 'multi-ue'), target, 'SUDO=', 'RUN_DIR=' + str(data)]
-                if config_dir is not None:
+                if not self.debug or target == 'du':
                     argv.append('CONFIG_DIR=' + str(config_dir))
-                elif target == 'du':
-                    argv.append('CONFIG_DIR=' + str(config.parent))
                 env = dict(os.environ)
                 options = {}
                 if target == 'gnu':
@@ -195,7 +202,7 @@ class Radio:
                     self.run.state['pdu'] = addresses
                     self.run.save()
                     print(f'政策 {policy} 就緒：UE1={addresses["embb"]}，UE2={addresses["urllc"]}', flush=True)
-                    return active_du()
+                    return active_du(self.cfg)
                 except (RuntimeError, ValueError) as exc:
                     last_error = str(exc)
                 time.sleep(1)

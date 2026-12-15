@@ -17,9 +17,26 @@ class Parameters(unittest.TestCase):
 
     def test_batch_defaults_and_positionals(self):
         from slice_benchmark.cli import main
-        for args,wanted in [(['batch'],('A','ul',3)),(['batch','B','dl','2'],('B','dl',2)),(['batch','--policy','C','--direction','ul','--rounds','1'],('C','ul',1))]:
-            with tempfile.TemporaryDirectory() as tmp,patch.object(sys,'argv',['slice-benchmark',*args]),patch('slice_benchmark.workflow.control_directory',return_value=Path(tmp)),patch('slice_benchmark.batch.run_batch',return_value=True) as run:
-                main();self.assertEqual(run.call_args.args[4:7],wanted)
+        for args,wanted in [(['batch'],('A','ul')),(['batch','B','dl','2'],('B','dl')),
+                            (['batch','--policy','C','--direction','ul','--rounds','2'],('C','ul'))]:
+            with tempfile.TemporaryDirectory() as tmp:
+                config=Path(tmp)/'custom.json'
+                config.write_text('{"batch_rounds": 2}')
+                with patch.object(sys,'argv',['slice-benchmark','--config',str(config),*args]), \
+                     patch('slice_benchmark.workflow.control_directory',return_value=Path(tmp)), \
+                     patch('slice_benchmark.batch.run_batch',return_value=True) as run:
+                    main()
+                    self.assertEqual(run.call_args.args[4:6],wanted)
+                    self.assertEqual(run.call_args.args[2]['batch_rounds'],2)
+
+    def test_conflicting_experiment_argument_fails_before_starting_batch(self):
+        from slice_benchmark.cli import main
+        with patch.object(sys,'argv',['slice-benchmark','batch','A','ul','7']), \
+             patch('slice_benchmark.batch.run_batch') as run, patch('sys.stderr',io.StringIO()) as error:
+            with self.assertRaises(SystemExit):
+                main()
+            run.assert_not_called()
+            self.assertIn('batch_rounds',error.getvalue())
 
     def test_owned_background_supervisor_start_status_and_stop(self):
         class FakeRadio:

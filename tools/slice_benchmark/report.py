@@ -205,7 +205,10 @@ def analyze(paths, on_probe=None):
         if name != 'manifest.json':
             continue
         manifest = json.loads(raw)
-        thresholds = manifest.get('configuration', {}).get('thresholds_ms', [10, 20, 50, 100, 200, 500, 1000])
+        configuration = manifest.get('configuration', {})
+        threshold_key = 'batch_thresholds_ms' if manifest.get('experiment_context', {}).get('batch') else 'thresholds_ms'
+        thresholds = configuration.get(threshold_key, configuration.get('thresholds_ms', [10, 20, 50, 100, 200, 500, 1000]))
+        overlap_thresholds = sorted(set(thresholds) | {configuration.get('urllc_overlap_threshold_ms', 100)})
         probes = {}
         timing = manifest.get('urllc_timing')
         overlap = {}
@@ -217,7 +220,7 @@ def analyze(paths, on_probe=None):
                 if on_probe and key in ('embb', 'urllc'):
                     on_probe(manifest, key, rows)
                 if timing and key in ('embb', 'urllc'):
-                    overlap[key] = overlap_probe(rows, timing, thresholds)
+                    overlap[key] = overlap_probe(rows, timing, overlap_thresholds)
         if not probes:
             continue
         clocks = {}
@@ -304,7 +307,10 @@ def compare_policies(reports):
                        'rate_hz':m.get('configuration',{}).get('probe_hz'),
                        'duration_s':m.get('duration_s'), 'warmup_s':m.get('warmup_s'),
                        'cooldown_s':m.get('cooldown_s')}),sort_keys=True),
-                   json.dumps(m.get('urllc_background'), sort_keys=True))
+                   json.dumps(m.get('urllc_background'), sort_keys=True),
+                   json.dumps({key: m.get('configuration', {}).get(key) for key in
+                               ('policies', 'embb_iperf_payload_bytes', 'urllc_iperf_payload_bytes',
+                                'urllc_iperf_port', 'iperf_interval_s')}, sort_keys=True))
             grouped.setdefault(key, {}).setdefault(m['policy'], []).append((report, probe))
     output = []
     contrasts = [('B−A', {'B': 1, 'A': -1}), ('D−C', {'D': 1, 'C': -1}),
@@ -419,11 +425,7 @@ def text_report(result):
     return '\n\n'.join(blocks)
 
 
-def rtt_rows(manifest, slice_name, rows):
-    """Retain each main-phase attempt, using the common probe origin on the time axis."""
-    origin = manifest.get('start_mono_ns')
-    if origin is None:
-        return
+def probe_attempts(manifest, rows):
     timing = manifest.get('urllc_timing', {})
     lo, hi = timing.get('overlap_start_mono_ns'), timing.get('overlap_end_mono_ns')
     sends = {r['seq']: r for r in rows if r['event'] == 'sent' and r.get('phase') == 'measure'}
@@ -438,10 +440,83 @@ def rtt_rows(manifest, slice_name, rows):
         if rtt is not None and (not math.isfinite(rtt) or rtt < 0):
             rtt = None
         overlap = int(lo <= actual < hi) if None not in (lo, hi, actual) else None
+        yield seq, scheduled, actual, rtt, status, overlap
+
+
+def rtt_rows(manifest, slice_name, rows):
+    """Retain the full time axis for explicit offline archive reports."""
+    origin = manifest.get('start_mono_ns')
+    if origin is None:
+        return
+    for seq, scheduled, actual, rtt, status, overlap in probe_attempts(manifest, rows):
         yield [manifest['run'], manifest.get('policy'), slice_name, seq,
                f'{(scheduled-origin)/1e9:.9f}' if scheduled is not None else None,
                f'{(actual-origin)/1e9:.9f}' if actual is not None else None,
                f'{rtt:.6f}' if rtt is not None else None, status, overlap]
+
+
+def write_experiment_probes(source, output):
+    def collect(manifest, name, rows):
+        with (output / f'rtt-{name}.csv').open('w', newline='', encoding='utf-8') as stream:
+            writer = csv.writer(stream, lineterminator='\n')
+            writer.writerow(('seq', 'rtt_ms', 'urllc_overlap'))
+            for seq, _, _, rtt, _, overlap in probe_attempts(manifest, rows):
+                writer.writerow((seq, 'non' if rtt is None else rtt, overlap or 0))
+
+    output.mkdir(parents=True, exist_ok=True)
+    return analyze([source], on_probe=collect)
+
+
+def average_columns(urllc):
+    slices = ('embb', 'urllc') if urllc else ('embb',)
+    return ([f'{name}_rtt_{quantile}_ms' for name in ('urllc', 'embb') for quantile in ('p50', 'p95', 'p99')]
+            + [f'{name}_receiver_{metric}' for name in slices for metric in ('throughput_mbps', 'loss_pct')])
+
+
+def average_values(report, urllc):
+    values = {}
+    for name in ('urllc', 'embb'):
+        rtt = report['probes'][name]['phases']['measure']['successful_rtt_ms']
+        for quantile in ('p50', 'p95', 'p99'):
+            values[f'{name}_rtt_{quantile}_ms'] = rtt[quantile]
+    slices = {'embb': 'load_delivery'}
+    expected = {'embb'} if report['manifest']['offered_mbps'] > 0 else set()
+    if urllc:
+        slices['urllc'] = 'urllc_load_delivery'
+        expected.add('urllc')
+    for name, key in slices.items():
+        delivery = report.get(key) or {}
+        throughput, loss = delivery.get('received_mbps'), delivery.get('lost_percent')
+        if name in expected and any(value is None or not math.isfinite(value) for value in (throughput, loss)):
+            raise ValueError(f'缺少 {name} 的 iperf 接收端統計')
+        values[f'{name}_receiver_throughput_mbps'] = throughput
+        values[f'{name}_receiver_loss_pct'] = loss
+    return values
+
+
+def average_line(values):
+    return ','.join('NaN' if value is None else format(value, '.6f').rstrip('0').rstrip('.')
+                    for value in values.values()) + '\n'
+
+
+def measurement_settings(cfg, urllc):
+    line = (f'主測 {cfg["duration_s"]:g} 秒｜冷卻 {cfg["cooldown_s"]:g} 秒｜'
+            f'每切片探測 {cfg["probe_hz"]:g} Hz、{cfg["probe_payload_bytes"]} Bytes')
+    if urllc:
+        line += (f'｜URLLC 背景 {urllc["bitrate_bps"]/1000:g} kbps，'
+                 f'第 {urllc["start_s"]:g} 秒起送 {urllc["duration_s"]:g} 秒')
+    return line
+
+
+def show_averages(values):
+    for name, label in (('urllc', 'URLLC'), ('embb', 'eMBB')):
+        rtt = ' / '.join(_number(values[f'{name}_rtt_{q}_ms']) for q in ('p50', 'p95', 'p99'))
+        line = f'  {label} RTT p50 / p95 / p99（ms） {rtt}'
+        if f'{name}_receiver_throughput_mbps' in values:
+            rate = values[f'{name}_receiver_throughput_mbps']
+            loss = values[f'{name}_receiver_loss_pct']
+            line += '｜背景接收 —' if rate is None else f'｜背景接收 {rate:.6g} Mbps、掉包 {_number(loss)}%'
+        print(line, flush=True)
 
 
 def write_report(paths, output, announce=True, rtt_csv=False):

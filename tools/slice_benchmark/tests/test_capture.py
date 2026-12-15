@@ -43,7 +43,7 @@ class MemoryCapture(unittest.TestCase):
         async def schedule(send,log,*args,**kwargs):
             for seq in range(3):send(seq,time.monotonic_ns(),'measure')
             return 3
-        options=dict(run='memory-test',slice='embb',rate=100,seconds=.03,warmup=0,cooldown=0,timeout=5)
+        options=dict(run='memory-test',slice='embb',rate=100,seconds=.03,warmup=0,cooldown=0,timeout=5,payload_bytes=150)
         try:
             with patch('builtins.open',side_effect=AssertionError('file write during capture')), \
                  patch('pathlib.Path.open',side_effect=AssertionError('file write during capture')), \

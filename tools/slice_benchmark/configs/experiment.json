@@ -8,6 +8,34 @@
   "urllc_pool": "10.60.128.0/17",
   "echo_port": 22100,
   "iperf_port": 5201,
+  "urllc_iperf_port": 5202,
+  "iperf_interval_s": 1,
+  "embb_iperf_payload_bytes": 1448,
+  "embb_iperf_lead_s": 2,
+  "embb_iperf_tail_s": 2,
+  "urllc_iperf_payload_bytes": 1200,
+  "urllc_bitrate_kbps": 100,
+  "urllc_start_s": 15,
+  "urllc_duration_s": 15,
+  "urllc_overlap_threshold_ms": 100,
+  "policies": {
+    "A": {
+      "embb": {"min_prb_policy_ratio": 0, "max_prb_policy_ratio": 100, "priority": 10},
+      "urllc": {"min_prb_policy_ratio": 0, "max_prb_policy_ratio": 100, "priority": 10}
+    },
+    "B": {
+      "embb": {"min_prb_policy_ratio": 0, "max_prb_policy_ratio": 100, "priority": 10},
+      "urllc": {"min_prb_policy_ratio": 0, "max_prb_policy_ratio": 100, "priority": 200}
+    },
+    "C": {
+      "embb": {"min_prb_policy_ratio": 0, "max_prb_policy_ratio": 50, "priority": 10},
+      "urllc": {"min_prb_policy_ratio": 0, "max_prb_policy_ratio": 100, "priority": 10}
+    },
+    "D": {
+      "embb": {"min_prb_policy_ratio": 0, "max_prb_policy_ratio": 50, "priority": 10},
+      "urllc": {"min_prb_policy_ratio": 0, "max_prb_policy_ratio": 100, "priority": 200}
+    }
+  },
   "kubectl": [
     "microk8s",
     "kubectl"
@@ -25,7 +53,11 @@
   "warmup_s": 0,
   "cooldown_s": 30,
   "repetitions": 5,
+  "batch_rounds": 3,
+  "batch_factors": [0.05, 0.1, 0.15, 0.2, 0.25],
+  "batch_thresholds_ms": [50, 100, 200, 500, 1000],
   "probe_hz": 25,
+  "probe_payload_bytes": 150,
   "request_timeout_s": 5,
   "max_pending": 512,
   "thresholds_ms": [
@@ -40,5 +72,9 @@
   "clock_pair_limit_ms": 1,
   "capacity_ul_mbps": null,
   "capacity_dl_mbps": null,
+  "manual_run_bitrate_mbps": 0,
+  "calibration_duration_s": 60,
+  "calibration_repetitions": 3,
+  "calibration_trim_s": 5,
   "camera_profiles": []
 }

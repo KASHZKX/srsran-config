@@ -1,15 +1,18 @@
 import random
-from .common import LOAD_FACTORS, POLICIES, atomic_json
+from .common import POLICIES, atomic_json
+from .config import load, trial_factors
 from pathlib import Path
 from .radio import fresh_id, require_ready_radio
 from .workflow import load_calibration
 
-def build_matrix(repetitions, seed):
+def build_matrix(repetitions, seed, factors=None):
+    if factors is None:
+        factors = trial_factors(load())
     rng = random.Random(seed)
     rows = []
     for repeat in range(1, repetitions + 1):
         block = [{'repeat': repeat, 'policy': policy, 'direction': direction, 'factor': factor}
-                 for direction in ('ul', 'dl') for factor in LOAD_FACTORS for policy in POLICIES]
+                 for direction in ('ul', 'dl') for factor in factors for policy in POLICIES]
         rng.shuffle(block)
         rows.extend(block)
     return rows
@@ -19,7 +22,7 @@ def matrix_plan(repo, cfg, control, seed=20261123):
     du = require_ready_radio(cfg)
     calibration = load_calibration(control, repo, cfg, du)
     name = fresh_id('matrix')
-    rows = build_matrix(cfg['repetitions'], seed)
+    rows = build_matrix(cfg['repetitions'], seed, trial_factors(cfg))
     for index, row in enumerate(rows, 1):
         row.update(index=index, offered_mbps=row['factor'] * calibration[f'capacity_{row["direction"]}_mbps'])
     path = Path(control) / (name + '.json')

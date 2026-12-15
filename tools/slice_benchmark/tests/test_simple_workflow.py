@@ -13,6 +13,7 @@ from contextlib import nullcontext
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from slice_benchmark.report import analyze_probe, compare_policies, write_report
+from slice_benchmark.config import load
 from slice_benchmark.workflow import receiver_capacity, calibrate, prepare_iperf, require_iperf_preparation
 from slice_benchmark.radio import Radio, fresh_id
 from slice_benchmark.plan import build_matrix
@@ -67,7 +68,7 @@ class Capacity(unittest.TestCase):
                  patch('slice_benchmark.workflow.finish',return_value=Path(tmp)/'raw.tar.gz') as finish, \
                  patch('builtins.print'):
                 with self.assertRaisesRegex(ValueError,'receiver unreachable'):
-                    calibrate(tmp,Path(tmp)/'runtime',{'camera_dn':'192.168.56.115','iperf_port':5201},control,debug=True)
+                    calibrate(tmp,Path(tmp)/'runtime',load(),control,debug=True)
                 finish.assert_called_once()
             self.assertEqual(previous.read_text(),'{"prior":"preserve"}')
             self.assertEqual(len(list((Path(tmp)/'runtime').glob('*/ran/failure.json'))),1)
@@ -219,11 +220,11 @@ class Management(unittest.TestCase):
                  patch('slice_benchmark.radio.check_pdu',return_value={'embb':'10.60.0.1','urllc':'10.60.128.1'}), \
                  patch('slice_benchmark.radio.active_du',return_value={'policy':'B'}), \
                  patch('slice_benchmark.radio.time.sleep'), patch('builtins.print'):
-                radio=Radio(repo,Path(tmp)/'runtime',control,{},debug=True)
+                radio=Radio(repo,Path(tmp)/'runtime',control,load(),debug=True)
                 radio.start('B')
                 self.assertEqual([r[0] for r in calls],['cp','up','du','gnu','ue','ue2'])
                 self.assertTrue(all('SUDO=' in r[1] for r in calls))
-                self.assertTrue(any(x.startswith('CONFIG_DIR=') and '/B' in x for x in calls[2][1]))
+                self.assertTrue(any(x.startswith('CONFIG_DIR=') and '/radio-B-' in x for x in calls[2][1]))
                 self.assertEqual(next(r[2]['user'] for r in calls if r[0]=='gnu'),1000)
                 self.assertTrue(all('user' not in r[2] for r in calls if r[0]!='gnu'))
                 radio.stop()
@@ -259,7 +260,7 @@ class ManualWorkflow(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(module,'require_ready_radio',return_value={}), \
              patch.object(module,'load_calibration',return_value={'run':'cal-1','signature':'fixed','capacity_ul_mbps':10,'capacity_dl_mbps':20}), \
              patch('builtins.print'):
-            path=module.matrix_plan(tmp,{'repetitions':5},tmp,17)
+            path=module.matrix_plan(tmp,load(),tmp,17)
             plan=json.loads(path.read_text())
             self.assertEqual(len(plan['conditions']),240)
             self.assertEqual({r['factor'] for r in plan['conditions']},{0,.05,.10,.15,.20,.25})

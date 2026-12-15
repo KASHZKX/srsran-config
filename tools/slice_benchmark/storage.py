@@ -33,12 +33,22 @@ def source_config(path):
     return source
 
 
-def quiet_radio_configs(repo, destination, policy):
-    """Change capture/logging only; leave source configs and network settings intact."""
-    import configparser
+def write_du(source, target, du, policy):
     import json
     import yaml
     from .common import sha256
+    from .policies import apply_policy
+    apply_policy(du, policy)
+    target.write_text(yaml.safe_dump(du, sort_keys=False))
+    target.with_suffix('.source.json').write_text(json.dumps({
+        'source': str(source.resolve()), 'source_sha256': sha256(source),
+        'effective_sha256': sha256(target)}))
+
+
+def quiet_radio_configs(repo, destination, policy, settings):
+    """Change capture/logging only; leave source configs and network settings intact."""
+    import configparser
+    import yaml
     repo, destination = Path(repo), Path(destination)
     destination.mkdir()
     for name in ('cu_cp.yml', 'cu_up.yml', 'du_zmq.yml'):
@@ -55,11 +65,10 @@ def quiet_radio_configs(repo, destination, policy):
             cfg['metrics'].update(autostart_stdout_metrics=False, enable_log=False,
                                   enable_verbose=False)
         target = destination / name
-        target.write_text(yaml.safe_dump(cfg, sort_keys=False))
-        # Kept adjacent to the ephemeral config; no changes to the calibrated source.
-        target.with_suffix('.source.json').write_text(json.dumps({
-            'source': str(source.resolve()), 'source_sha256': sha256(source),
-            'effective_sha256': sha256(target)}))
+        if name == 'du_zmq.yml':
+            write_du(source, target, cfg, settings)
+        else:
+            target.write_text(yaml.safe_dump(cfg, sort_keys=False))
     for name in ('ue.conf', 'ue2.conf'):
         cfg = configparser.ConfigParser(inline_comment_prefixes=('#', ';'))
         cfg.read(repo / 'multi-ue' / name)

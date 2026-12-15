@@ -1,22 +1,38 @@
 """Regression checks for the optional URLLC background and overlap reporting."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from slice_benchmark.background import urllc_options, urllc_timing
+from slice_benchmark.background import receiver_table, urllc_options, urllc_timing
+from slice_benchmark.config import load
 from slice_benchmark.report import overlap_probe, rtt_rows
+from slice_benchmark.workflow import retain_iperf
 
 NS = 1_000_000_000
+RECEIVER = {'start': 0, 'end': 1, 'bytes': 12500, 'bits_per_second': 100000,
+            'jitter_ms': 0.125, 'lost_packets': 2, 'packets': 20, 'lost_percent': 10,
+            'sender': False}
+
+
+def interval(row):
+    return {'streams': [{'socket': 5}], 'sum': row}
 
 
 class DualBackground(unittest.TestCase):
     def test_urllc_options_keep_single_background_default(self):
-        self.assertIsNone(urllc_options(None, None, None, 60))
-        self.assertEqual(urllc_options('100K', None, None, 60),
-                         {'bitrate_bps': 100_000, 'start_s': 15, 'duration_s': 15})
+        cfg = dict(load(), urllc_bitrate_kbps=209.611, urllc_start_s=15, urllc_duration_s=30)
+        self.assertIsNone(urllc_options(cfg, None))
+        self.assertEqual(urllc_options(cfg, True),
+                         {'bitrate_bps': 209611, 'start_s': 15, 'duration_s': 30})
+        with self.assertRaisesRegex(ValueError, 'urllc_bitrate_kbps'):
+            urllc_options(cfg, '100K')
         with self.assertRaises(ValueError):
-            urllc_options(None, 20, None, 60)
+            urllc_options(cfg, None, 20)
         with self.assertRaises(ValueError):
-            urllc_options('100K', 55, 10, 60)
+            urllc_options(dict(cfg, urllc_start_s=55), True)
 
     def test_iperf_time_uncertainty_and_measurement_boundary(self):
         anchor = {'wall_ns': 1000 * NS, 'mono_ns': 100 * NS}
@@ -61,3 +77,34 @@ class DualBackground(unittest.TestCase):
                                                     '20.040000000', '59.960000000'])
         self.assertEqual([r[6:] for r in csv_rows], [['50.000000', 'reply', 0], [None, 'timeout', 1],
                                                      [None, 'unsent_schedule', None], ['50.000000', 'reply', 0]])
+
+    def test_iperf_text_exports_use_only_native_ul_receiver_columns(self):
+        with TemporaryDirectory() as temp:
+            base = Path(temp)
+            raw = base / 'raw'
+            raw.mkdir()
+            output = base / 'report' / 'iperf'
+            sender = {**RECEIVER, 'sender': True, 'bits_per_second': 900000}
+            data = {'intervals': [interval(sender)], 'end': {'sum_received': RECEIVER},
+                    'server_output_json': {'intervals': [interval(RECEIVER)]}}
+            for name in ('iperf-client.json', 'iperf-urllc-client.json'):
+                (raw / name).write_text(json.dumps(data))
+            retain_iperf(SimpleNamespace(directory=raw, name='trial-test'), output, 'ul')
+            self.assertEqual({file.name for file in output.iterdir()}, {'iperf-embb.txt', 'iperf-urllc.txt'})
+            for name in ('embb', 'urllc'):
+                table = (output / f'iperf-{name}.txt').read_text(encoding='utf-8')
+                self.assertEqual(table.splitlines()[0].split(),
+                                 '[ ID] Interval Transfer Bitrate Jitter Lost/Total Datagrams'.split())
+                self.assertIn('100.00 Kbits/sec', table)
+                self.assertIn('2/20 (10.00%)', table)
+                self.assertNotIn('900.00 Kbits/sec', table)
+                self.assertTrue(table.strip().endswith('receiver'))
+
+    def test_iperf_text_uses_local_dl_receiver_even_if_server_output_is_present(self):
+        server = {**RECEIVER, 'bits_per_second': 900000}
+        data = {'intervals': [interval({**RECEIVER, 'omitted': True}), interval(RECEIVER)],
+                'server_output_json': {'intervals': [interval(server)]}, 'error': 'control socket closed'}
+        table = '\n'.join(receiver_table(data, 'dl'))
+        self.assertFalse(table.endswith('receiver'))
+        self.assertEqual(table.count('100.00 Kbits/sec'), 1)
+        self.assertNotIn('900.00 Kbits/sec', table)

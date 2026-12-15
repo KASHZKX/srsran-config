@@ -44,6 +44,7 @@ def sender(sock, options, token, start, go, cooling, cool_go, ready, capture):
     worker_signals()
     from .capture import PHASES, SENT, SKIPPED, SEND_ERROR, MAIN_DONE, TX_DONE
     from .probe import packet, schedule
+    payload_bytes = options['payload_bytes']
     period_ns = 1e9 / options['rate']
     capture.stage.value = 1
     ready.set()
@@ -60,7 +61,7 @@ def sender(sock, options, token, start, go, cooling, cool_go, ready, capture):
         if mono - scheduled >= period_ns:
             capture.append(SKIPPED, seq, PHASES[phase], mono=mono, scheduled=scheduled)
             return
-        data = packet(token, seq, wall)
+        data = packet(token, seq, wall, payload_bytes=payload_bytes)
         before_send = time.monotonic_ns()
         try:
             sock.send(data)
@@ -79,9 +80,11 @@ def sender(sock, options, token, start, go, cooling, cool_go, ready, capture):
     sock.close()
 
 
-def receiver(sock, token, stop, ready, capture):
+def receiver(sock, token, stop, ready, capture, payload_bytes=None):
     worker_signals()
-    from .probe import unpack
+    from .probe import DEFAULT_PAYLOAD_BYTES, unpack
+    if payload_bytes is None:
+        payload_bytes = DEFAULT_PAYLOAD_BYTES
     from .capture import RECEIVED, INVALID, SOCKET_ERROR, RX_DONE
     capture.stage.value = 1
     ready.set()
@@ -98,7 +101,7 @@ def receiver(sock, token, stop, ready, capture):
             capture.append(SOCKET_ERROR, mono=time.monotonic_ns(), error_code=exc.errno or 0)
             continue
         try:
-            response, received_token, seq, t1, t2, t3, processing = unpack(data)
+            response, received_token, seq, t1, t2, t3, processing = unpack(data, payload_bytes)
             if not response or received_token != token or processing < 0 or seq >= 2**63:
                 raise ValueError('invalid reply')
             capture.append(RECEIVED, seq, wall=wall, mono=mono, t1=t1, t2=t2, t3=t3,
@@ -113,12 +116,11 @@ def receiver(sock, token, stop, ready, capture):
 def capture_rows(tx, rx, options, token, start, cooling, workers, local_address, destination):
     """Convert fixed records after both writers have stopped, never during sending."""
     from .capture import SENT, SKIPPED, SEND_ERROR, MAIN_DONE, TX_DONE, RECEIVED, INVALID, SOCKET_ERROR, RX_DONE
-    from .probe import SIZE
     phases = ('warmup', 'measure', 'cooldown')
     tx_rows = [dict(event='started', run=options['run'], slice=options['slice'], token=token.hex(),
         worker_pid=workers[0].pid, start_mono_ns=start, rate_hz=options['rate'],
         duration_s=options['seconds'], warmup_s=options['warmup'], cooldown_s=options['cooldown'],
-        timeout_s=options['timeout'], payload_bytes=SIZE, cooldown_mode='receive-only', local_address=local_address,
+        timeout_s=options['timeout'], payload_bytes=options['payload_bytes'], cooldown_mode='receive-only', local_address=local_address,
         destination=destination, capture_mode='fixed-memory-v1', capture_overflow=tx.overflow.value)]
     rx_rows = [dict(event='started', token=token.hex(), worker_pid=workers[1].pid,
                    capture_overflow=rx.overflow.value)]
@@ -151,7 +153,6 @@ def capture_rows(tx, rx, options, token, start, cooling, workers, local_address,
 
 def reconcile(tx_rows, rx_rows, allow_incomplete=False, cutoff_ns=None, force_incomplete=False):
     """Build the existing report input without coupling reception to transmission."""
-    from .probe import SIZE
     starts = [r for r in tx_rows if r['event'] == 'started']
     finishes = [r for r in tx_rows if r['event'] == 'finished']
     rx_starts = [r for r in rx_rows if r['event'] == 'started']
@@ -167,7 +168,7 @@ def reconcile(tx_rows, rx_rows, allow_incomplete=False, cutoff_ns=None, force_in
     sends = {r['seq']: r for r in tx_rows if r['event'] == 'sent'}
     if len(sends) != sum(r['event']=='sent' for r in tx_rows):
         raise ValueError('duplicate transmit sequence')
-    rows = [dict(start, metric='udp_rtt', payload_bytes=SIZE, decoupled=True,
+    rows = [dict(start, metric='udp_rtt', decoupled=True,
                  capture_complete=not incomplete,
                  capture_overflow=start.get('capture_overflow',0)+rx_starts[0].get('capture_overflow',0),
                  receiver_pid=rx_starts[0]['worker_pid'],
@@ -218,8 +219,11 @@ def reconcile(tx_rows, rx_rows, allow_incomplete=False, cutoff_ns=None, force_in
 
 
 async def run(args):
+    from .probe import DEFAULT_PAYLOAD_BYTES, validate_payload
+    payload_bytes = getattr(args, 'payload_bytes', DEFAULT_PAYLOAD_BYTES)
+    validate_payload(payload_bytes)
     options = dict(run=run_id(args.run), slice=args.slice, rate=args.rate, seconds=args.seconds,
-                   warmup=args.warmup, cooldown=getattr(args,'cooldown',0), timeout=args.timeout)
+                   warmup=args.warmup, cooldown=getattr(args,'cooldown',0), timeout=args.timeout, payload_bytes=payload_bytes)
     if options['warmup'] != 0:
         raise ValueError('UDP正式探測已取消暖機；請移除非零 --warmup 設定')
     output = Path(args.output)
@@ -239,7 +243,7 @@ async def run(args):
     sock = socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
     sock.bind((args.bind,0));sock.connect((args.host,args.port));sock.setblocking(False)
     workers = [ctx.Process(target=sender,args=(sock,options,token,start,go,cooling,cool_go,tx_ready,tx)),
-               ctx.Process(target=receiver,args=(sock,token,stop,rx_ready,rx))]
+               ctx.Process(target=receiver,args=(sock,token,stop,rx_ready,rx,payload_bytes))]
     start_file = getattr(args,'start_file',None)
     deadline = time.monotonic()+30
     complete = False
