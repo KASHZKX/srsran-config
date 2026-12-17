@@ -11,7 +11,7 @@ For every trial whose run id time lies inside the DU log, writes one row per tri
     response rate, p99 with timeouts counted as 5000 ms, receiver Mbps and loss;
   * DU log in the window (trial id time +11 to +41 s): per UE PRB/s, PRB share of used PRBs
     and of the whole cell (52 PRB x slots), grants/s, PRB per grant, B/PRB, CRC failure,
-    PUSCH SINR, UL MCS and SNR (METRICS), simulated-time ratio (wall s per 1000 slots);
+    PUSCH SINR, UL MCS, SNR and OLLA offset (METRICS), simulated-time ratio (wall s per 1000 slots);
   * RLC anomaly counts in each UE log, in the window and over the whole radio run.
 It only reads logs. Raw logs can be deleted afterwards; the CSV is what the analysis uses.
 """
@@ -44,6 +44,8 @@ PUSCH = re.compile(r'PUSCH: rnti=(0x[0-9a-f]+) .*?tbs=(\d+) crc=(OK|KO) .*?sinr=
 UE_METRICS = re.compile(r'Scheduler UE ue=\d+ pci=\d+ rnti=(0x[0-9a-f]+) metrics: .*?'
                         r'pusch_snr_db=(-?[\d.]+|ovl|n/a).*? ul_mcs=(\d+)')
 CELL_METRICS = 'MAC cell pci=1 metrics: '
+OLLA = re.compile(r' ul_olla=(-?[\d.]+)')
+OLLA_CLAMP_DB = -4.9   # OCUDU UL OLLA offset saturates at -5 dB
 GATEWAY = re.compile(r'Found F1-U default gateway for DRB\. sst: (\d+)')
 F1U_UE = re.compile(r'\[DU-F1-U \] \[I\] ue=(\d+) DRB1 ')
 RUN_TIME = re.compile(r'-(\d{8}T\d{6})Z-')
@@ -215,8 +217,11 @@ def du_window(du_log, windows, ue_sst):
             elif 'Scheduler UE' in line:
                 u = UE_METRICS.search(line)
                 if u:
-                    d = acc[hit]['metrics'].setdefault(u.group(1), {'mcs': [], 'snr': []})
+                    d = acc[hit]['metrics'].setdefault(u.group(1), {'mcs': [], 'snr': [], 'olla': []})
                     d['mcs'].append(int(u.group(3)))
+                    o = OLLA.search(line)
+                    if o:
+                        d['olla'].append(float(o.group(1)))
                     if u.group(2) not in ('ovl', 'n/a'):
                         d['snr'].append(float(u.group(2)))
             elif CELL_METRICS in line:
@@ -242,7 +247,7 @@ def du_metrics(a, rnti_sst, seconds):
         g = a['grants'].get(rnti, {'n': 0, 'prb': [], 'tbs': 0, 'newtx': 0, 'new_tbs': 0})
         prb = sum(g['prb'])
         p = a['pusch'].get(rnti, {'ok': 0, 'ko': 0, 'sinr': []})
-        mt = a['metrics'].get(rnti, {'mcs': [], 'snr': []})
+        mt = a['metrics'].get(rnti, {'mcs': [], 'snr': [], 'olla': []})
         out.update({
             f'{role}_prb_per_s': prb / seconds,
             f'{role}_prb_share_used': prb / used_total if used_total else None,
@@ -260,6 +265,9 @@ def du_metrics(a, rnti_sst, seconds):
             f'{role}_ul_mcs_mean': mean(mt['mcs']),
             f'{role}_ul_mcs_sd': sd(mt['mcs']),
             f'{role}_pusch_snr_db_mean': mean(mt['snr']),
+            f'{role}_ul_olla_db_mean': mean(mt['olla']),
+            f'{role}_ul_olla_at_clamp_frac': (sum(o <= OLLA_CLAMP_DB for o in mt['olla']) / len(mt['olla'])
+                                              if mt['olla'] else None),
         })
     return out
 
