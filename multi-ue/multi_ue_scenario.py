@@ -35,7 +35,7 @@ class multi_ue_scenario(gr.top_block):
         self.ue2_path_loss_db = ue2_path_loss_db = 0
         self.ue1_path_loss_db = ue1_path_loss_db = 0
         self.slow_down_ratio = slow_down_ratio = 1
-        self.samp_rate = samp_rate = 23040000
+        self.samp_rate = samp_rate = 11520000
 
         ##################################################
         # Blocks

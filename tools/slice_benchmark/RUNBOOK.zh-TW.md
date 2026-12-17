@@ -1,5 +1,13 @@
 # 兩階段實驗前置環境操作手冊
 
+## 預設精簡輸出與 debug
+
+目前實驗使用 `radio`、`prepare`、`calibrate`、`trial`、`batch` 參數入口；完整操作見 `QUICKSTART.zh-TW.md`。
+正式輸出包含兩切片逐包 RTT、各背景流的 iperf 接收端表格，以及平均報告。檔案結構見 [快速開始](QUICKSTART.zh-TW.md)。
+測量的探測原始資料僅供當輪計算統計，完成／中斷後清除；Radio 的暫存設定在 `radio-stop` 後清除。舊檔案不自動刪除。
+`radio A --debug` 與 `batch A ul --debug` 分別控制 Radio 與量測診斷。Server 需要紀錄時使用 `serve --debug`，Core/User 需要觀測時使用 `observe --debug`。
+診斷用的 `summary.json` 或既有封存檔可透過 `report --archive` 再分析；以下手動低階診斷流程與既有封存檔格式仍可使用。
+
 ## 範圍與目前狀態（2026-11-23）
 
 | VM | Repository | 建立內容 |
@@ -176,11 +184,11 @@ Server start 啟動兩個 echo、綁 `.115` 的 iperf server，以及 monitor/pi
 低負載演練在 A、無背景流量，從 RAN 執行：
 
 ```bash
-sudo python3 tools/slice-benchmark --config tools/slice_benchmark/configs/experiment.json run --role ran --stage 1 --policy A --run sb-lowload-001 --du-config benchmark/policies/A/du_zmq.yml --bitrate-mbps 0 --seconds 10 --warmup 2
+sudo python3 tools/slice-benchmark --config tools/slice_benchmark/configs/experiment.json run --role ran --stage 1 --policy A --run sb-lowload-001 --du-config benchmark/policies/A/du_zmq.yml
 ```
 
-正式預設暖機30、正式300、cooldown30秒，10Hz、64並行上限、每筆5秒期限。
-cooldown 中停止 iperf，但探測與資源觀測持續。run 不切換政策、不修改路由。
+正式預設無暖機、正式60、只接收的cooldown30秒，25Hz、150 Bytes UDP payload、UDP無等待回覆上限、每筆5秒期限；正式區間每台UE預期1500筆。
+cooldown 中不發送新探測或背景流量，Receiver只接收主測回覆；資源觀測僅debug啟用。run 不切換政策、不修改路由。
 第一階段不要啟動 Gazebo／RMF。至少用受限 pcap 驗證 TUN 與兩條 N6 的去回程：
 
 ```bash
@@ -207,7 +215,7 @@ sudo ip netns exec ue1 iperf3 -c 192.168.56.115 -p 5201 -t 60 -R -J --get-server
 
 每次輸出另存新檔，取接收端穩定區間 bitrate 的中位數，明確記錄穩定區間。
 填入 configuration 的 capacity_ul_mbps / capacity_dl_mbps，四政策共用同組容量。
-run `--bitrate-mbps` 使用0、0.25C、0.5C 的絕對值；方向分開。
+`batch` 依 `batch_factors` 執行。底層的 `run` 若需指定絕對速率，在設定檔填入 `manual_run_bitrate_mbps`。若要演練短測，調整 `duration_s`。
 
 ```bash
 python3 tools/slice-benchmark --config tools/slice_benchmark/configs/experiment.json matrix --stage 1 --seed 20261123 --output matrix-stage1.json
@@ -307,3 +315,39 @@ sudo ip -4 route del 10.60.128.0/17 via 192.168.56.114 dev enp0s8 src 192.168.56
 管理網路／loopback 測試只驗證工具，不代表雙切片路徑或第二階段配送已成功。
 完整 ECDF、門檻曲線、各輪政策差與95%CI將於正式實驗資料收集後進行；
 本次不以成功回覆延遲掩蓋 timeout/error/unsent，不產生虛構正式結果。
+
+## 正式探測：獨立收發與事後對帳
+
+兩條探測是獨立的UDP echo流：UE1 → 192.168.56.115:22100、UE2 → 192.168.56.112:22100；eMBB背景另用UE1 → 192.168.56.115:5201的iperf3 UDP。各有獨立socket／程序，探測不使用iperf server；eMBB兩流仍共享無線及核心路徑。0C只關閉背景，兩條探測仍各為每方向30kbps的UDP payload。
+
+每個UE的UDP工具管理獨立TX與RX程序，共用該流socket並各寫自己的固定容量記憶體紀錄。兩個UE都回報ready後，協調程序派發共同的單調時鐘起點。Sender只在主測期間每40ms排一包，不等待回覆，不使用`max_pending`；該設定與`--max-pending`僅留給HTTP。錯過至少40ms的時槽記為未送出，不集中補發。RX只接收並記錄時間；所有配對、逾時及重複／亂序分類均在接收結束後進行。
+
+背景iperf加入起訖保護時間，並以實際iperf起點與intervals保守查核完整主測覆蓋；完成後兩UE共同進入完整30秒安靜冷卻。保護／過渡時間另計。冷卻30秒已涵蓋每包5秒期限，不再額外等待5秒。完整RTT使用RAN同一台主機的單調時鐘；reflector處理時間與扣除後RTT另列於summary.json，不視為純網路RTT或單向延遲。
+
+主測60秒每UE預期1500包，暖機已取消；冷卻30秒不排程新探測。整輪完成後，漏送、記錄不完整、共同起點不符或背景未覆蓋主測均標為無效；保存已取得的資料後停止 batch。網路逾時／丟包仍是有效結果。無效輪次排除政策比較；不同探測設計、頻率、封包大小或量測時長不混合比較。`summary.json`含`valid_for_comparison`、`quality`、`transport`、排程偏移及輔助時間分布。
+
+使用 `trial B ul 0.15` 或 `batch B ul`，輪數在 `configs/experiment.json` 的 `batch_rounds` 設定。需要原始 tx/rx、合併紀錄與 tar 時加 `--debug`。
+
+## 探測收發熱路徑與失敗保留
+
+目前採用 `decoupled-v2 / fixed-memory-v1`：Sender／Receiver 在開始前預配置、觸碰匿名共享記憶體頁，收發期間只填入固定長度二進位紀錄，不逐包JSON序列化、不開檔、不flush，也不做fsync。Linux協調程序使用fork啟動四個獨立worker，共享已載入的程式頁，降低同時重新載入Python的記憶體與major-page-fault壓力；沒有新增CPU綁定或即時優先權。
+
+預設每流容量是排程包數+16個TX紀錄、兩倍排程包數+64個RX紀錄。25Hz、0/60/60秒約需兩UE合計1.0MiB資料buffer。每流配置上限32MiB，超過即於開始前拒絕。紀錄容量用盡只計overflow，不等待或放慢Sender；該輪標記無效。這些是有界的記錄空間，並非等待回覆的發送上限。
+
+收發停止、worker回收後才對帳與輸出；`--debug`另存獨立tx/rx JSONL，預設只暫存合併資料供報告使用。取消／逾時也嘗試保存部分紀錄，尚未等滿5秒的請求標為unfinished，不當作網路逾時；不完整輪次仍排除正式比較。summary.json保存卡住的子程序、worker狀態與階段通知，避免只留下「找不到探測紀錄」。
+
+summary.json另含 `send_call_ns`、`recv_call_ns`、`tx_record_write_ns`、`rx_record_write_ns` 的分布；record_write在此指記憶體記錄耗時，不是磁碟寫入時間。配合原有schedule_lag判斷socket呼叫與排程延遲。buffer寫法不同的舊資料不與新版混合比較。修正無法保證資源嚴重不足的VM仍可維持25Hz，實際是否有效仍以主測排程1500包及實際發送數判定。
+
+## 最新時序：取消暖機、冷卻只接收
+
+預設warmup_s=0、duration_s=60、cooldown_s=30。每UE只排程主測1500包，Sender完成主測後即停止發送。兩個Receiver在冷卻期間只接收先前主測封包的回覆；回覆仍歸屬原主測封包，不會成為冷卻樣本。暖機及冷卻的scheduled/sent均為0。UDP非零warmup設定會明確拒絕。
+
+有背景時，保留iperf的啟動／結束保護與收尾過渡，確保完整主測覆蓋；背景程序結束後才開始安靜冷卻，此時不再產生新探測或新背景資料。既有封包回覆及連線收尾控制封包仍可返回。冷卻30秒涵蓋5秒請求期限，沒有第二段額外5秒等待；內部短測若接收窗口小於請求期限，至少保留完整請求期限。TCP容量校準方法不變。
+
+新版探測標記為decoupled-v3、cooldown_mode=receive-only，與舊時序分開作政策比較。已有報告保留，下一次trial/batch自動採用新預設，無須重啟Core/RAN。
+
+## 25 Hz 與 30 秒只接收冷卻
+
+目前預設：無暖機、150 Bytes UDP payload、25 Hz（每40ms一個時槽）、主測60秒每UE排程1500包；背景停止後，冷卻30秒只接收，不再發探測或背景資料。每次名義90秒，另加起訖保護及結果處理；每輪五個倍率約7.5分鐘，五輪約37.5分鐘以上。
+
+request_timeout_s仍為5秒，冷卻時間不會把5秒後返回的封包改算成功回覆；它們仍計為late。30秒冷卻用於等待既有封包及降低相鄰測試的積壓影響，是否能消除後續輪次RTT上升需由新批次確認。batch背景倍率0.05～0.25C、step=0.05；原容量基準保持不變；新頻率／冷卻參數會記錄在probe_profile，與舊100Hz或10秒冷卻資料分開比較。

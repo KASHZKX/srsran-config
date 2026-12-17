@@ -14,9 +14,9 @@
   "embb_iperf_lead_s": 2,
   "embb_iperf_tail_s": 2,
   "urllc_iperf_payload_bytes": 1200,
-  "urllc_bitrate_kbps": 100,
-  "urllc_start_s": 15,
-  "urllc_duration_s": 15,
+  "urllc_bitrate_kbps": 500,
+  "urllc_start_s": 0,
+  "urllc_duration_s": 49,
   "urllc_overlap_threshold_ms": 100,
   "policies": {
     "A": {
@@ -49,12 +49,12 @@
     "core": "core",
     "user": "user"
   },
-  "duration_s": 60,
+  "duration_s": 50,
   "warmup_s": 0,
   "cooldown_s": 30,
   "repetitions": 5,
   "batch_rounds": 3,
-  "batch_factors": [0.05, 0.1, 0.15, 0.2, 0.25],
+  "batch_factors": [0.05, 0.1, 0.15, 0.2, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5],
   "batch_thresholds_ms": [50, 100, 200, 500, 1000],
   "probe_hz": 25,
   "probe_payload_bytes": 150,
@@ -70,8 +70,8 @@
     1000
   ],
   "clock_pair_limit_ms": 1,
-  "capacity_ul_mbps": null,
-  "capacity_dl_mbps": null,
+  "capacity_ul_mbps": 1.5,
+  "capacity_dl_mbps": 10.0,
   "manual_run_bitrate_mbps": 0,
   "calibration_duration_s": 60,
   "calibration_repetitions": 3,
