@@ -9,7 +9,9 @@ import re
 import subprocess
 import time
 
-POLICIES = ('A', 'B', 'C', 'D')
+POLICIES = ('A', 'B', 'C', 'D', 'S')
+# Policies whose DU has no cell_cfg.slicing: both UEs' DRBs share OCUDU's default DRB slice.
+SINGLE_SLICE_POLICIES = ('S',)
 ROLES = ('server', 'ran', 'user', 'core', 'edge')
 
 

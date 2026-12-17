@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 import re
 
-from .common import POLICIES
+from .common import POLICIES, SINGLE_SLICE_POLICIES
 
 DEFAULT_PATH = Path(__file__).parent / 'configs/experiment.json'
 PRB_KEYS = ('min_prb_policy_ratio', 'max_prb_policy_ratio', 'priority')
@@ -87,10 +87,14 @@ def load(path=None):
         raise ValueError('set both capacity_ul_mbps and capacity_dl_mbps, or leave both null')
     policies = cfg['policies']
     if not isinstance(policies, dict) or set(policies) != set(POLICIES):
-        raise ValueError('policies must define A, B, C and D')
+        raise ValueError(f'policies must define {", ".join(POLICIES)}')
     for name, policy in policies.items():
         if not isinstance(policy, dict) or set(policy) != {'embb', 'urllc'}:
             raise ValueError(f'policies.{name} must define embb and urllc')
+        if name in SINGLE_SLICE_POLICIES:
+            if any(values is not None for values in policy.values()):
+                raise ValueError(f'policies.{name} is single-slice: embb and urllc must be null')
+            continue
         for slice_name, values in policy.items():
             if not isinstance(values, dict) or set(values) != set(PRB_KEYS):
                 raise ValueError(f'policies.{name}.{slice_name} must define {PRB_KEYS}')

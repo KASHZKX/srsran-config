@@ -34,7 +34,8 @@
     "D": {
       "embb": {"min_prb_policy_ratio": 0, "max_prb_policy_ratio": 50, "priority": 10},
       "urllc": {"min_prb_policy_ratio": 0, "max_prb_policy_ratio": 100, "priority": 200}
-    }
+    },
+    "S": {"embb": null, "urllc": null}
   },
   "kubectl": [
     "microk8s",

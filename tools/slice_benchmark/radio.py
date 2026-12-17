@@ -30,8 +30,13 @@ def require_host(expected):
 
 def check_policy_config(path, policy):
     import yaml
+    from .policies import is_single_slice
     cfg = yaml.safe_load(Path(path).read_text())
-    slices = cfg['cell_cfg']['slicing']
+    if is_single_slice(policy):
+        if 'slicing' in cfg['cell_cfg']:
+            raise ValueError('單一切片政策的 DU 不應有 cell_cfg.slicing，請重啟 RAN')
+        return
+    slices = cfg['cell_cfg'].get('slicing') or []
     if [(s['sst'], s['sd']) for s in slices] != [(1, 66051), (2, 1122867)]:
         raise ValueError('DU 的 UE／slice 對應不符本實驗')
     if [s['sched_cfg'] for s in slices] != [policy['embb'], policy['urllc']]:
@@ -41,8 +46,9 @@ def check_policy_config(path, policy):
 def invariant_hash(path):
     import yaml
     cfg = yaml.safe_load(Path(path).read_text())
-    for item in cfg['cell_cfg']['slicing']:
-        item.pop('sched_cfg')
+    # Drop the whole slicing section so single- and dual-slice DUs share one invariant
+    # when everything except slicing is identical.
+    cfg['cell_cfg'].pop('slicing', None)
     return hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
 
 

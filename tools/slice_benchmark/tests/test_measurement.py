@@ -146,9 +146,12 @@ class Ownership(unittest.TestCase):
             normalized = []
             for name, expected in load()['policies'].items():
                 cfg = yaml.safe_load((output/name/'du_zmq.yml').read_text())
-                for slice_cfg, key in zip(cfg['cell_cfg']['slicing'], ('embb','urllc')):
-                    values = slice_cfg.pop('sched_cfg')
-                    self.assertEqual(values, expected[key])
+                if expected['embb'] is None:
+                    # Single slice: the whole slicing section is removed, nothing else changes.
+                    self.assertNotIn('slicing', cfg['cell_cfg'])
+                else:
+                    for slice_cfg, key in zip(cfg['cell_cfg'].pop('slicing'), ('embb','urllc')):
+                        self.assertEqual(slice_cfg.pop('sched_cfg'), expected[key])
                 normalized.append(cfg)
             self.assertTrue(all(cfg == normalized[0] for cfg in normalized))
             self.assertEqual(base.read_text(), (output/'original-du_zmq.yml').read_text())

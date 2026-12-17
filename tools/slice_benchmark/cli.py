@@ -136,7 +136,7 @@ def condition(args, cfg, run):
     policy_path = Path(args.du_config).resolve(strict=True) if args.du_config else None
     if policy_path:
         policy_cfg = yaml.safe_load(policy_path.read_text())
-        got = [s['sched_cfg'] for s in policy_cfg['cell_cfg']['slicing']]
+        got = [s['sched_cfg'] for s in policy_cfg['cell_cfg'].get('slicing') or []] or [None, None]
         want = [cfg['policies'][args.policy][s] for s in ('embb', 'urllc')]
         if got != want:
             raise ValueError('--du-config does not match --policy')
@@ -168,7 +168,7 @@ def condition(args, cfg, run):
     if not math.isfinite(args.bitrate_mbps) or args.bitrate_mbps < 0:
         raise ValueError('bitrate must be finite and nonnegative')
     manifest = dict(run=run.name, stage=args.stage, policy=args.policy,
-                    policy_values={kind: [settings[key] for key in PRB_KEYS]
+                    policy_values={kind: None if settings is None else [settings[key] for key in PRB_KEYS]
                                    for kind, settings in cfg['policies'][args.policy].items()}, configuration=cfg,
                     du_config=str(policy_path) if policy_path else None,
                     du_sha256=sha256(policy_path) if policy_path else None,

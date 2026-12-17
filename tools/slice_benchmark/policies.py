@@ -8,10 +8,23 @@ from .common import atomic_json, sha256
 from .config import load
 
 
+EXPECTED_SLICES = [(1, 66051), (2, 1122867)]
+
+
+def is_single_slice(policy):
+    return policy['embb'] is None and policy['urllc'] is None
+
+
 def apply_policy(du, policy):
-    slices = du['cell_cfg']['slicing']
-    if [(s['sst'], s['sd']) for s in slices] != [(1, 66051), (2, 1122867)]:
+    slices = du['cell_cfg'].get('slicing')
+    if slices is not None and [(s['sst'], s['sd']) for s in slices] != EXPECTED_SLICES:
         raise ValueError('DU 的 UE／slice 對應不符本實驗')
+    if is_single_slice(policy):
+        # Single slice: no RRM policy members, so OCUDU puts both UEs' DRBs in its default DRB slice.
+        du['cell_cfg'].pop('slicing', None)
+        return
+    if slices is None:
+        raise ValueError('雙切片政策需要 DU 的 cell_cfg.slicing')
     for item, kind in zip(slices, ('embb', 'urllc')):
         item['sched_cfg'] = dict(policy[kind])
 
@@ -22,7 +35,7 @@ def generate(base, output, cfg=None):
     output.mkdir(parents=True, exist_ok=False)
     source = yaml.safe_load(base.read_text())
     slices = source['cell_cfg']['slicing']
-    if [(s['sst'], s['sd']) for s in slices] != [(1, 66051), (2, 1122867)]:
+    if [(s['sst'], s['sd']) for s in slices] != EXPECTED_SLICES:
         raise ValueError('base must contain exactly slice 1:010203 then 2:112233')
     shutil.copy2(base, output / 'original-du_zmq.yml')
     index = {'base': str(base), 'base_sha256': sha256(base), 'policies': {}}
