@@ -40,6 +40,7 @@ cell_cfg:
     mcs_table: qam64
   pusch:
     mcs_table: qam64
+    olla_max_snr_offset: 15.0
 log:
   filename: logs/du_zmq.log
   all_level: info

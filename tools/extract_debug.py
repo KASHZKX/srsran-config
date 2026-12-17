@@ -12,6 +12,7 @@ For every trial whose run id time lies inside the DU log, writes one row per tri
   * DU log in the window (trial id time +11 to +41 s): per UE PRB/s, PRB share of used PRBs
     and of the whole cell (52 PRB x slots), grants/s, PRB per grant, B/PRB, CRC failure,
     PUSCH SINR, UL MCS, SNR and OLLA offset (METRICS), simulated-time ratio (wall s per 1000 slots);
+  * the DU's UL OLLA limit (pusch olla_max_snr_offset, default 5 dB);
   * RLC anomaly counts in each UE log, in the window and over the whole radio run.
 It only reads logs. Raw logs can be deleted afterwards; the CSV is what the analysis uses.
 """
@@ -45,7 +46,7 @@ UE_METRICS = re.compile(r'Scheduler UE ue=\d+ pci=\d+ rnti=(0x[0-9a-f]+) metrics
                         r'pusch_snr_db=(-?[\d.]+|ovl|n/a).*? ul_mcs=(\d+)')
 CELL_METRICS = 'MAC cell pci=1 metrics: '
 OLLA = re.compile(r' ul_olla=(-?[\d.]+)')
-OLLA_CLAMP_DB = -4.9   # OCUDU UL OLLA offset saturates at -5 dB
+OLLA_DEFAULT_MAX_DB = 5.0   # OCUDU default pusch olla_max_snr_offset
 GATEWAY = re.compile(r'Found F1-U default gateway for DRB\. sst: (\d+)')
 F1U_UE = re.compile(r'\[DU-F1-U \] \[I\] ue=(\d+) DRB1 ')
 RUN_TIME = re.compile(r'-(\d{8}T\d{6})Z-')
@@ -230,7 +231,7 @@ def du_window(du_log, windows, ue_sst):
     return acc, rnti_sst
 
 
-def du_metrics(a, rnti_sst, seconds):
+def du_metrics(a, rnti_sst, seconds, olla_clamp_db):
     out = {}
     cells = a['cells']
     gaps = [(t2 - t1) / (n2 / 1000) for (t1, _), (t2, n2) in zip(cells, cells[1:]) if n2]
@@ -266,7 +267,7 @@ def du_metrics(a, rnti_sst, seconds):
             f'{role}_ul_mcs_sd': sd(mt['mcs']),
             f'{role}_pusch_snr_db_mean': mean(mt['snr']),
             f'{role}_ul_olla_db_mean': mean(mt['olla']),
-            f'{role}_ul_olla_at_clamp_frac': (sum(o <= OLLA_CLAMP_DB for o in mt['olla']) / len(mt['olla'])
+            f'{role}_ul_olla_at_clamp_frac': (sum(o <= olla_clamp_db for o in mt['olla']) / len(mt['olla'])
                                               if mt['olla'] else None),
         })
     return out
@@ -317,6 +318,9 @@ def main():
     last = du_log.stat().st_mtime
     du_cfg = (args.radio / 'config' / 'du_zmq.yml').read_text()
     single = 'slicing:' not in du_cfg
+    m = re.search(r'olla_max_snr_offset:\s*([\d.]+)', du_cfg)
+    olla_max = float(m.group(1)) if m else OLLA_DEFAULT_MAX_DB
+    olla_clamp_db = -olla_max + 0.1   # offset counted as saturated within 0.1 dB of the limit
 
     trials = []
     for report in sorted(args.exports.glob('trial-*-report')):
@@ -339,9 +343,10 @@ def main():
     rows = []
     for w, report in sorted(windows.items()):
         row = {'block': args.block, 'radio': args.radio.name, 'du_single_slice': single,
+               'olla_max_snr_offset_db': olla_max,
                'srsue_embb': build['embb'], 'srsue_urllc': build['urllc']}
         row.update(trial_row(report))
-        row.update(du_metrics(acc[w], rnti_sst, seconds))
+        row.update(du_metrics(acc[w], rnti_sst, seconds, olla_clamp_db))
         for name, (per_window, total) in rlc.items():
             for k in RLC_PATTERNS:
                 row[f'{name}_rlc_{k}_window'] = per_window[w][k]
