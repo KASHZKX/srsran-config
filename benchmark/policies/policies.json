@@ -33,38 +33,6 @@
           200
         ]
       }
-    },
-    "C": {
-      "path": "/home/ubuntu/srsran-config/benchmark/policies/C/du_zmq.yml",
-      "sha256": "409872109ae2d3c0333d516d5a294ab3e0c27dcf9395b0025ea5d1288ca4dea3",
-      "policy": {
-        "embb": [
-          0,
-          50,
-          10
-        ],
-        "urllc": [
-          0,
-          100,
-          10
-        ]
-      }
-    },
-    "D": {
-      "path": "/home/ubuntu/srsran-config/benchmark/policies/D/du_zmq.yml",
-      "sha256": "620641ca01da092973f0bb8c2bbc42bbcb21a9b37ba44e10e72ff2673a04dd69",
-      "policy": {
-        "embb": [
-          0,
-          50,
-          10
-        ],
-        "urllc": [
-          0,
-          100,
-          200
-        ]
-      }
     }
   }
 }

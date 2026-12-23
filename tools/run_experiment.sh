@@ -1,5 +1,5 @@
 #!/bin/bash
-# Usage: sudo [env CMAIN=1.0 CBOTH=1.5 URLLC_KBPS=500 KS="..."] bash tools/run_experiment.sh <policy A|B|C|D> <main|secondary> <reps> [--debug]
+# Usage: sudo [env CMAIN=1.0 CBOTH=1.5 URLLC_KBPS=500 KS="..."] bash tools/run_experiment.sh <policy S|A|B> <main|secondary> <reps> [--debug]
 #   main      : eMBB = k * C_main, URLLC = probes only             (needs CMAIN=<Mbps>)
 #   secondary : eMBB = k * C_both (CBOTH, default 1.5 Mbps), URLLC background = URLLC_KBPS (default 500)
 # k defaults to "0 0.25 0.5 0.75 1.0 1.25 1.5" (override with KS); rep is the outer loop.

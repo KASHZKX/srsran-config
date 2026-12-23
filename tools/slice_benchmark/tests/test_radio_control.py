@@ -18,7 +18,7 @@ class Parameters(unittest.TestCase):
     def test_batch_defaults_and_positionals(self):
         from slice_benchmark.cli import main
         for args,wanted in [(['batch'],('A','ul')),(['batch','B','dl','2'],('B','dl')),
-                            (['batch','--policy','C','--direction','ul','--rounds','2'],('C','ul'))]:
+                            (['batch','--policy','S','--direction','ul','--rounds','2'],('S','ul'))]:
             with tempfile.TemporaryDirectory() as tmp:
                 config=Path(tmp)/'custom.json'
                 config.write_text('{"batch_rounds": 2}')
